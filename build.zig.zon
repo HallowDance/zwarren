@@ -1,0 +1,19 @@
+.{
+    // The package name. In Zig 0.16 this is an enum literal (leading dot), not a string.
+    .name = .zwarren,
+    .version = "0.1.0",
+    // A globally-unique id for this package. Generated once; never change it.
+    .fingerprint = 0x43c2340b78bc37ac,
+    .minimum_zig_version = "0.16.0",
+    // We have no third-party dependencies — everything is the Zig std library
+    // plus libc (which we link in build.zig), so this table stays empty.
+    .dependencies = .{},
+    // Files that belong to this package (used for hashing / packaging).
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "DOCS.md",
+    },
+}
