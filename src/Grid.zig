@@ -43,6 +43,30 @@ pub const Cell = struct {
     pen: Pen = .{},
 };
 
+/// An inline image placed in the grid (see the iTerm2 handling in Parser.zig).
+///
+/// The tricky part of an image isn't the pixels — it's *where it lives* as the
+/// screen scrolls. A character cell is addressed by a (column, row) that shifts
+/// the moment anything scrolls, which is no good as an anchor. So we pin each
+/// image to an **absolute row**: a number that never changes once assigned,
+/// counting from the very first line the terminal ever showed. `scrolled_total`
+/// (below) is how many rows have scrolled off the top so far, which is exactly
+/// the absolute index of the live screen's top row — so converting between the
+/// two is one subtraction (see `imageScreenRow`).
+pub const Image = struct {
+    anchor: u64, // absolute row of the image's top edge
+    col: u16, // starting column
+    cols: u16, // width in cells
+    rows: u16, // height in cells
+    px_w: u32, // source pixel dimensions (the frontend scales to fit the cells)
+    px_h: u32,
+    rgba: []u8, // owned: width*height*4 bytes
+
+    fn deinit(self: *Image, allocator: std.mem.Allocator) void {
+        allocator.free(self.rgba);
+    }
+};
+
 allocator: std.mem.Allocator,
 rows: u16,
 cols: u16,
@@ -63,6 +87,23 @@ hist: [][]Cell,
 hist_start: usize = 0,
 hist_len: usize = 0,
 view: usize = 0,
+
+// --- inline images ---
+// Images are anchored to absolute rows (see `Image`). `scrolled_total` is the
+// running count of rows that have scrolled off the top of the live screen — the
+// absolute index of the top live row. `cell_px_w`/`cell_px_h` are the pixel
+// size of one cell, which only the GUI knows; it sets them via `setCellPixels`.
+// They stay 0 in headless modes, where images are simply dropped. `osc` is a
+// scratch buffer the parser fills with an OSC sequence's body (an image can be
+// hundreds of KB of base64, too big to keep on the parser's stack).
+images: std.ArrayList(Image) = .empty,
+scrolled_total: u64 = 0,
+cell_px_w: u16 = 0,
+cell_px_h: u16 = 0,
+osc: std.ArrayList(u8) = .empty,
+
+/// Cap the OSC scratch buffer so a runaway stream can't grow it without bound.
+const max_osc = 16 * 1024 * 1024;
 
 /// How many scrollback rows we keep. ~5000 lines is plenty for reading agent
 /// output without using much memory.
@@ -86,6 +127,9 @@ pub fn deinit(self: *Grid) void {
     for (0..self.hist_len) |i| self.allocator.free(self.histRow(i));
     self.allocator.free(self.hist);
     self.allocator.free(self.cells);
+    for (self.images.items) |*img| img.deinit(self.allocator);
+    self.images.deinit(self.allocator);
+    self.osc.deinit(self.allocator);
 }
 
 // --- scrollback API -------------------------------------------------------
@@ -97,6 +141,7 @@ fn histRow(self: *const Grid, i: usize) []Cell {
 
 /// Push a copy of one row into the history ring, evicting the oldest if full.
 fn pushHistory(self: *Grid, line: []const Cell) void {
+    self.scrolled_total += 1; // one more row has left the live screen's top
     const dup = self.allocator.dupe(Cell, line) catch return; // drop on OOM
     if (self.hist_len < self.hist.len) {
         self.hist[(self.hist_start + self.hist_len) % self.hist.len] = dup;
@@ -146,8 +191,23 @@ fn row(self: *Grid, y: usize) []Cell {
 /// Reset the whole grid to blanks (default pen) and home the cursor.
 pub fn clear(self: *Grid) void {
     @memset(self.cells, .{});
+    self.dropLiveImages();
     self.cx = 0;
     self.cy = 0;
+}
+
+/// Remove images anchored on the live screen (absolute row >= scrolled_total),
+/// used when the screen is cleared. Images already in scrollback stay put.
+fn dropLiveImages(self: *Grid) void {
+    var i: usize = 0;
+    while (i < self.images.items.len) {
+        if (self.images.items[i].anchor >= self.scrolled_total) {
+            var gone = self.images.swapRemove(i);
+            gone.deinit(self.allocator);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Resize the grid, preserving the top-left region that still fits. Used when
@@ -257,7 +317,10 @@ pub fn eraseInLine(self: *Grid, mode: u16) void {
 pub fn eraseInDisplay(self: *Grid, mode: u16) void {
     const line_start = @as(usize, self.cy) * self.cols;
     switch (mode) {
-        2, 3 => @memset(self.cells, .{}),
+        2, 3 => {
+            @memset(self.cells, .{});
+            self.dropLiveImages();
+        },
         1 => {
             @memset(self.cells[0..line_start], .{});
             self.eraseInLine(1);
@@ -288,6 +351,121 @@ pub fn scrollUp(self: *Grid, n: u16) void {
     const keep = self.cells.len - shift;
     std.mem.copyForwards(Cell, self.cells[0..keep], self.cells[shift..]);
     @memset(self.cells[keep..], .{});
+    // Some images may now have scrolled out of even the history; reclaim them.
+    if (self.images.items.len > 0) self.pruneImages();
+}
+
+// --- inline images --------------------------------------------------------
+
+/// Tell the grid the pixel size of one character cell. Only the GUI knows this,
+/// so it calls in once after opening the window. Until then images are dropped
+/// (there's no way to size them), which is exactly what the headless modes want.
+pub fn setCellPixels(self: *Grid, w: u16, h: u16) void {
+    self.cell_px_w = w;
+    self.cell_px_h = h;
+}
+
+/// Begin collecting an OSC sequence body (the parser calls this on `ESC ]`).
+pub fn oscStart(self: *Grid) void {
+    self.osc.clearRetainingCapacity();
+}
+
+/// Append one byte of the current OSC body, ignoring anything past the cap.
+pub fn oscPush(self: *Grid, b: u8) void {
+    if (self.osc.items.len >= max_osc) return;
+    self.osc.append(self.allocator, b) catch {};
+}
+
+/// The OSC body collected so far.
+pub fn oscSlice(self: *const Grid) []const u8 {
+    return self.osc.items;
+}
+
+/// Place a decoded image at the cursor. `want_cols`/`want_rows` are an explicit
+/// cell size if the escape sequence asked for one, else null (size from the
+/// pixels). Takes ownership of `rgba`: on success the grid frees it later, and
+/// on the error path the caller still owns it. The cursor moves to the start of
+/// the line just below the image, so following output doesn't overlap it.
+pub fn placeImage(self: *Grid, px_w: u32, px_h: u32, rgba: []u8, want_cols: ?u16, want_rows: ?u16) !void {
+    if (self.cell_px_w == 0 or self.cell_px_h == 0) return error.NoCellSize;
+
+    const fit = self.imageCells(px_w, px_h, want_cols, want_rows);
+    self.pruneImages(); // make room / drop anything already gone
+    try self.images.append(self.allocator, .{
+        .anchor = self.scrolled_total + self.cy,
+        .col = self.cx,
+        .cols = fit.cols,
+        .rows = fit.rows,
+        .px_w = px_w,
+        .px_h = px_h,
+        .rgba = rgba,
+    });
+
+    // Reserve vertical space: drop to column 0 and feed one line per image row,
+    // scrolling the screen as needed (which also moves the image up with it,
+    // since its anchor is absolute).
+    self.cx = 0;
+    var k: u16 = 0;
+    while (k < fit.rows) : (k += 1) self.lineFeed();
+}
+
+/// Work out an image's size in cells. We honour an explicit request, otherwise
+/// round the pixel size up to whole cells; if only one dimension is given we
+/// scale the other to keep the aspect ratio. Everything is clamped to the
+/// screen so one image can't be wider or taller than the grid.
+fn imageCells(self: *const Grid, px_w: u32, px_h: u32, want_cols: ?u16, want_rows: ?u16) struct { cols: u16, rows: u16 } {
+    const cw: u64 = self.cell_px_w;
+    const ch: u64 = self.cell_px_h;
+    const pw: u64 = px_w;
+    const ph: u64 = px_h;
+
+    var cols: u64 = want_cols orelse 0;
+    var rows: u64 = want_rows orelse 0;
+    if (cols == 0 and rows == 0) { // neither given → round pixels up to cells
+        cols = divCeil(pw, cw);
+        rows = divCeil(ph, ch);
+    } else if (rows == 0) { // width given → derive height from the aspect ratio
+        rows = divCeil(ph * (cols * cw), pw * ch);
+    } else if (cols == 0) { // height given → derive width
+        cols = divCeil(pw * (rows * ch), ph * cw);
+    }
+
+    return .{
+        .cols = @intCast(std.math.clamp(cols, 1, self.cols)),
+        .rows = @intCast(std.math.clamp(rows, 1, self.rows)),
+    };
+}
+
+/// The image's top edge as a *screen* row (0 = top of the visible area),
+/// accounting for how far we're scrolled back. May be negative or past the
+/// bottom when the image is partly or wholly off-screen; the caller clips.
+pub fn imageScreenRow(self: *const Grid, img: Image) i64 {
+    // top live row is absolute `scrolled_total`; scrolling back by `view` shows
+    // rows starting `view` earlier, so screen row = anchor - (scrolled_total - view).
+    return @as(i64, @intCast(img.anchor)) - @as(i64, @intCast(self.scrolled_total)) + @as(i64, @intCast(self.view));
+}
+
+/// Drop images that have scrolled past the end of the history we keep, freeing
+/// their pixels. The oldest absolute row still reachable is
+/// `scrolled_total - hist_len`; an image entirely above that is gone for good.
+fn pruneImages(self: *Grid) void {
+    const oldest: i64 = @as(i64, @intCast(self.scrolled_total)) - @as(i64, @intCast(self.hist_len));
+    var i: usize = 0;
+    while (i < self.images.items.len) {
+        const img = self.images.items[i];
+        if (@as(i64, @intCast(img.anchor)) + img.rows <= oldest) {
+            var gone = self.images.swapRemove(i); // order doesn't matter for images
+            gone.deinit(self.allocator);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Integer ceiling division (rounds up), guarding against a zero denominator.
+fn divCeil(num: u64, den: u64) u64 {
+    if (den == 0) return 1;
+    return (num + den - 1) / den;
 }
 
 // --- colours & attributes (CSI m, "SGR") ----------------------------------
@@ -429,6 +607,37 @@ test "SGR sets and resets the pen" {
     g.applySgr(&.{0}); // reset
     try testing.expect(!g.pen.bold);
     try testing.expectEqual(Color.default, g.pen.fg);
+}
+
+test "an inline image sizes to cells, anchors absolutely, and tracks scrolling" {
+    var g = try Grid.init(testing.allocator, 4, 10);
+    defer g.deinit();
+    g.setCellPixels(8, 16); // 8x16-pixel cells
+
+    // A 16x32-pixel image with no explicit cell size rounds to 2x2 cells.
+    const rgba = try testing.allocator.alloc(u8, 16 * 32 * 4);
+    try g.placeImage(16, 32, rgba, null, null); // grid now owns rgba
+
+    try testing.expectEqual(@as(usize, 1), g.images.items.len);
+    const img = g.images.items[0];
+    try testing.expectEqual(@as(u16, 2), img.cols);
+    try testing.expectEqual(@as(u16, 2), img.rows);
+    try testing.expectEqual(@as(u64, 0), img.anchor); // placed at the top row
+    try testing.expectEqual(@as(u16, 2), g.cy); // cursor dropped below the image
+    try testing.expectEqual(@as(i64, 0), g.imageScreenRow(img)); // visible at row 0
+
+    // Scroll the screen up once: the anchor is unchanged but the image now sits
+    // one row higher on screen (partly above the top edge).
+    g.scrollUp(1);
+    try testing.expectEqual(@as(i64, -1), g.imageScreenRow(g.images.items[0]));
+}
+
+test "images without a known cell size are refused (headless modes)" {
+    var g = try Grid.init(testing.allocator, 4, 10);
+    defer g.deinit();
+    const rgba = try testing.allocator.alloc(u8, 4);
+    defer testing.allocator.free(rgba); // on error the caller still owns it
+    try testing.expectError(error.NoCellSize, g.placeImage(1, 1, rgba, null, null));
 }
 
 test "erase in line clears from the cursor to the end" {

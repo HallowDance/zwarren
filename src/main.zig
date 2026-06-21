@@ -115,6 +115,10 @@ fn runMux(allocator: std.mem.Allocator, argv: []const [*:0]const u8, count: usiz
     var mux = try Mux.init(allocator, argv, count, cells.cols, cells.rows);
     defer mux.deinit();
 
+    // Inline images need to know the pixel size of a cell to scale themselves;
+    // only the window knows that, so pass it to each pane's grid now.
+    for (mux.panes()) |*s| s.grid.setCellPixels(win.cw, win.ch);
+
     // We poll every pane's PTY master plus the X connection, all at once: the
     // first `count` entries are panes, the one after them is X.
     var fds_buf: [5]posix.pollfd = undefined;

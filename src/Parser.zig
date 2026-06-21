@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const Grid = @import("Grid.zig");
+const png = @import("png.zig");
 const Parser = @This();
 
 /// Where we are in the middle of decoding. `ground` is "just text"; the others
@@ -64,10 +65,19 @@ fn advance(self: *Parser, b: u8) void {
         .escape => self.escape(b),
         .csi => self.csi(b),
         .osc => {
-            if (b == 0x07) self.state = .ground; // BEL ends an OSC string
-            if (b == 0x1b) self.state = .osc_esc; // maybe ESC \ (ST)
+            if (b == 0x07) { // BEL terminates the string
+                self.dispatchOsc();
+                self.state = .ground;
+            } else if (b == 0x1b) {
+                self.state = .osc_esc; // maybe the ESC of an ST (ESC \) terminator
+            } else {
+                self.grid.oscPush(b); // collect the body for dispatchOsc
+            }
         },
-        .osc_esc => self.state = .ground, // assume the '\' of ST; done either way
+        .osc_esc => {
+            if (b == 0x5c) self.dispatchOsc(); // ESC \ = ST, the string terminator
+            self.state = .ground; // any other byte aborts the sequence
+        },
         .charset => self.state = .ground, // swallow the charset id byte
     }
 }
@@ -128,7 +138,10 @@ fn escape(self: *Parser, b: u8) void {
             self.private = false;
             self.state = .csi;
         },
-        ']' => self.state = .osc, // OSC: set title etc. — contents ignored
+        ']' => { // OSC: window title, colours, and inline images
+            self.grid.oscStart();
+            self.state = .osc;
+        },
         '(', ')', '*', '+' => self.state = .charset, // designate charset, skip next
         'c' => { // RIS: full reset
             self.grid.clear();
@@ -211,6 +224,75 @@ fn dispatch(self: *Parser, final: u8) void {
     }
 }
 
+// --- OSC sequences (ESC ] ... ST), including inline images ----------------
+
+// iTerm2's inline-image escape is an OSC whose body starts with this. After it
+// comes `key=value;key=value...:<base64 image file>`. Tools like imgcat, chafa
+// (`-f iterm`) and matplotlib's iterm backend emit it; this is what lets a
+// picture appear in the terminal. Other OSC bodies (e.g. "0;title") we ignore.
+const image_prefix = "1337;File=";
+
+/// Act on a completed OSC body (collected in `grid.osc`). Right now the only
+/// one we handle is the inline image; everything else is silently dropped, just
+/// as before.
+fn dispatchOsc(self: *Parser) void {
+    const body = self.grid.oscSlice();
+    if (std.mem.startsWith(u8, body, image_prefix)) {
+        self.placeInlineImage(body[image_prefix.len..]);
+    }
+}
+
+/// Parse `key=value;...:<base64>`, decode the image, and hand it to the grid.
+/// Anything malformed (bad base64, unsupported image, no room) just returns —
+/// a dropped image is far better than a crashed terminal.
+fn placeInlineImage(self: *Parser, spec: []const u8) void {
+    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return;
+    const args = spec[0..colon];
+    const b64 = spec[colon + 1 ..];
+
+    // Read any explicit size. iTerm2 allows cells ("10"), pixels ("160px") and
+    // percentages; we honour cells and pixels and let the grid auto-size the
+    // rest (preserving the aspect ratio when only one side is given).
+    var want_cols: ?u16 = null;
+    var want_rows: ?u16 = null;
+    var it = std.mem.splitScalar(u8, args, ';');
+    while (it.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        const key = kv[0..eq];
+        const val = kv[eq + 1 ..];
+        if (std.mem.eql(u8, key, "width")) want_cols = sizeInCells(val, self.grid.cell_px_w);
+        if (std.mem.eql(u8, key, "height")) want_rows = sizeInCells(val, self.grid.cell_px_h);
+    }
+
+    const allocator = self.grid.allocator;
+
+    // Decode the base64 payload into the raw file bytes. `decoderWithIgnore`
+    // skips any whitespace some senders sprinkle in.
+    const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const raw = allocator.alloc(u8, dec.calcSizeUpperBound(b64.len)) catch return;
+    defer allocator.free(raw);
+    const n = dec.decode(raw, b64) catch return;
+
+    // Decode the image file to pixels, then give the pixels to the grid. On a
+    // placement error the grid hasn't taken ownership, so we free them here.
+    var img = png.decode(allocator, raw[0..n]) catch return;
+    self.grid.placeImage(img.width, img.height, img.rgba, want_cols, want_rows) catch img.deinit();
+}
+
+/// Convert an iTerm2 size token to a cell count. "10" is already cells; "160px"
+/// is pixels (rounded up to whole cells); anything else (percent, "auto", or a
+/// parse failure) yields null, meaning "you decide".
+fn sizeInCells(val: []const u8, cell_px: u16) ?u16 {
+    if (val.len == 0) return null;
+    if (std.mem.endsWith(u8, val, "px")) {
+        const px = std.fmt.parseInt(u32, val[0 .. val.len - 2], 10) catch return null;
+        if (cell_px == 0) return null;
+        return @intCast(@min((px + cell_px - 1) / cell_px, std.math.maxInt(u16)));
+    }
+    if (std.mem.endsWith(u8, val, "%")) return null; // percentage: let grid size it
+    return std.fmt.parseInt(u16, val, 10) catch null;
+}
+
 // --- tests ----------------------------------------------------------------
 
 const testing = std.testing;
@@ -249,6 +331,54 @@ test "erase-display clears everything" {
     p.feed(&g, "hi");
     p.feed(&g, "\x1b[2J");
     try testing.expectEqual(@as(u21, ' '), g.at(0, 0).cp);
+}
+
+test "an OSC title sequence is ignored and following text still prints" {
+    var g = try Grid.init(testing.allocator, 2, 10);
+    defer g.deinit();
+    var p: Parser = .{};
+    p.feed(&g, "\x1b]0;my title\x07hi"); // set-title OSC, BEL-terminated, then "hi"
+    try testing.expectEqual(@as(u21, 'h'), g.at(0, 0).cp);
+    try testing.expectEqual(@as(u21, 'i'), g.at(1, 0).cp);
+}
+
+test "an OSC terminated by ST (ESC backslash) is also ignored cleanly" {
+    var g = try Grid.init(testing.allocator, 2, 10);
+    defer g.deinit();
+    var p: Parser = .{};
+    p.feed(&g, "\x1b]0;t\x1b\\X"); // ESC \ terminator, then "X"
+    try testing.expectEqual(@as(u21, 'X'), g.at(0, 0).cp);
+}
+
+test "an OSC 1337 inline image is decoded and placed in the grid" {
+    // A real 2x2 RGBA PNG (zlib-compressed), the kind imgcat/chafa would send.
+    const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR42mP4z8DwHwyBNAg0AABJSQl4nFEXkgAAAABJRU5ErkJggg==";
+
+    var g = try Grid.init(testing.allocator, 6, 20);
+    defer g.deinit();
+    g.setCellPixels(8, 16); // give images a cell size to scale to
+
+    var p: Parser = .{};
+    // OSC 1337;File=inline=1:<base64>  terminated by BEL.
+    p.feed(&g, "\x1b]1337;File=inline=1:");
+    p.feed(&g, png_b64); // payload can arrive in a separate read
+    p.feed(&g, "\x07");
+
+    try testing.expectEqual(@as(usize, 1), g.images.items.len);
+    const img = g.images.items[0];
+    try testing.expectEqual(@as(u32, 2), img.px_w);
+    try testing.expectEqual(@as(u32, 2), img.px_h);
+    // 2x2 pixels in 8x16 cells rounds up to a single cell.
+    try testing.expectEqual(@as(u16, 1), img.cols);
+    try testing.expectEqual(@as(u16, 1), img.rows);
+}
+
+test "sizeInCells understands cells, pixels, and gives up gracefully" {
+    try testing.expectEqual(@as(?u16, 10), sizeInCells("10", 8));
+    try testing.expectEqual(@as(?u16, 20), sizeInCells("160px", 8)); // 160/8
+    try testing.expectEqual(@as(?u16, 21), sizeInCells("161px", 8)); // rounds up
+    try testing.expectEqual(@as(?u16, null), sizeInCells("50%", 8));
+    try testing.expectEqual(@as(?u16, null), sizeInCells("auto", 8));
 }
 
 test "a split multi-byte UTF-8 character still decodes" {

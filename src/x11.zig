@@ -295,6 +295,9 @@ fn drawPane(self: *Window, mux: *Mux, i: usize) void {
         }
     }
 
+    // Inline images sit on top of the text cells they occupy.
+    for (s.grid.images.items) |img| self.drawImage(&s.grid, img, r);
+
     // A small status digit in the corner: green = focused, yellow = has new
     // output you haven't looked at, grey = idle. Only with multiple panes.
     if (mux.count > 1) {
@@ -345,6 +348,96 @@ fn drawChar(self: *Window, at: Point, cp: u21, color: *const c.XftColor) void {
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
     c.XftDrawStringUtf8(self.draw, color, self.fontFor(cp), at.x, at.y + self.ascent, &buf, @intCast(n));
+}
+
+// --- inline images --------------------------------------------------------
+
+/// Paint one inline image into the off-screen pixmap. The image is stored as
+/// RGBA pixels at its natural resolution; here we scale it (nearest-neighbour)
+/// to the cell box the grid assigned it, composite its alpha over the terminal
+/// background, and clip it to the pane and window. We build only the pixels
+/// that are actually visible, so a half-scrolled or oversized image is cheap.
+fn drawImage(self: *Window, g: *const Grid, img: Grid.Image, r: Mux.Rect) void {
+    // This pixel packing assumes a 24/32-bit TrueColor visual (the norm on
+    // Linux). On anything else we skip the image rather than draw garbage.
+    const depth: c_uint = @intCast(c.XDefaultDepth(self.dpy, self.screen));
+    if (depth != 24 and depth != 32) return;
+
+    const cw: i64 = self.cw;
+    const ch: i64 = self.ch;
+
+    // Where the image wants to go, in window pixels (before clipping).
+    const dst_x0: i64 = (@as(i64, r.x) + img.col) * cw;
+    const dst_y0: i64 = (@as(i64, r.y) + g.imageScreenRow(img)) * ch;
+    const dst_w: i64 = @as(i64, img.cols) * cw;
+    const dst_h: i64 = @as(i64, img.rows) * ch;
+
+    // The pane's pixel box — we never draw outside it.
+    const pane_x0: i64 = @as(i64, r.x) * cw;
+    const pane_y0: i64 = @as(i64, r.y) * ch;
+    const pane_x1: i64 = pane_x0 + @as(i64, r.cols) * cw;
+    const pane_y1: i64 = pane_y0 + @as(i64, r.rows) * ch;
+
+    // Visible rectangle = destination ∩ pane ∩ window.
+    const vx0 = @max(@max(dst_x0, pane_x0), 0);
+    const vy0 = @max(@max(dst_y0, pane_y0), 0);
+    const vx1 = @min(@min(dst_x0 + dst_w, pane_x1), @as(i64, @intCast(self.pix_w)));
+    const vy1 = @min(@min(dst_y0 + dst_h, pane_y1), @as(i64, @intCast(self.pix_h)));
+    if (vx1 <= vx0 or vy1 <= vy0) return; // wholly off-screen
+
+    const vw: usize = @intCast(vx1 - vx0);
+    const vh: usize = @intCast(vy1 - vy0);
+
+    const buf = self.allocator.alloc(u32, vw * vh) catch return;
+    defer self.allocator.free(buf);
+
+    // Background to composite transparent pixels over (XftColor is 16-bit).
+    const bg_r: u32 = self.def_bg.color.red >> 8;
+    const bg_g: u32 = self.def_bg.color.green >> 8;
+    const bg_b: u32 = self.def_bg.color.blue >> 8;
+
+    // A TrueColor visual gives each channel a contiguous bit mask; the channel's
+    // shift is the number of trailing zeros in its mask.
+    const r_shift: u5 = @intCast(@ctz(self.visual.*.red_mask));
+    const g_shift: u5 = @intCast(@ctz(self.visual.*.green_mask));
+    const b_shift: u5 = @intCast(@ctz(self.visual.*.blue_mask));
+
+    const pw: i64 = img.px_w;
+    const ph: i64 = img.px_h;
+
+    var dy: usize = 0;
+    while (dy < vh) : (dy += 1) {
+        // Map this output row back to a source row (nearest neighbour).
+        const off_y = (vy0 + @as(i64, @intCast(dy))) - dst_y0;
+        const sy: usize = @intCast(@min(ph - 1, @divFloor(off_y * ph, dst_h)));
+        var dx: usize = 0;
+        while (dx < vw) : (dx += 1) {
+            const off_x = (vx0 + @as(i64, @intCast(dx))) - dst_x0;
+            const sx: usize = @intCast(@min(pw - 1, @divFloor(off_x * pw, dst_w)));
+
+            const sp = (sy * img.px_w + sx) * 4;
+            const sr: u32 = img.rgba[sp];
+            const sg: u32 = img.rgba[sp + 1];
+            const sb: u32 = img.rgba[sp + 2];
+            const sa: u32 = img.rgba[sp + 3];
+            // Alpha over background: out = src*a/255 + bg*(255-a)/255.
+            const out_r = (sr * sa + bg_r * (255 - sa)) / 255;
+            const out_g = (sg * sa + bg_g * (255 - sa)) / 255;
+            const out_b = (sb * sa + bg_b * (255 - sa)) / 255;
+            buf[dy * vw + dx] = (out_r << r_shift) | (out_g << g_shift) | (out_b << b_shift);
+        }
+    }
+
+    // Wrap the buffer in an XImage and copy it onto the pixmap. We keep
+    // ownership of `buf` (freed by the defer above), so we null out the image's
+    // data pointer before XDestroyImage frees the XImage struct itself.
+    const ximg = c.XCreateImage(self.dpy, self.visual, depth, c.ZPixmap, 0, @ptrCast(buf.ptr), @intCast(vw), @intCast(vh), 32, 0) orelse return;
+    _ = c.XPutImage(self.dpy, self.pixmap, self.gc, ximg, 0, 0, @intCast(vx0), @intCast(vy0), @intCast(vw), @intCast(vh));
+    // Free the XImage struct but not our `buf`: null its data pointer first.
+    // (We call the destructor through the image's function table because the
+    // XDestroyImage macro doesn't survive @cImport translation.)
+    ximg.*.data = null;
+    if (ximg.*.f.destroy_image) |destroy| _ = destroy(ximg);
 }
 
 fn drawSeparators(self: *Window, mux: *Mux) void {
