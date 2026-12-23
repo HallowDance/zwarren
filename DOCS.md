@@ -196,19 +196,18 @@ In `ground`:
 ```zig
 fn ground(self: *Parser, b: u8) void {
     switch (b) {
-        0x1b => self.beginEscape(),          // ESC — a sequence starts
+        0x1b => self.state = .escape,         // ESC — a sequence starts
         0x0a, 0x0b, 0x0c => self.grid.lineFeed(),
         0x0d => self.grid.carriageReturn(),
         0x08 => self.grid.backspace(),
         0x09 => self.grid.tab(),
-        0x07 => {},                           // BEL — nothing visual
-        0x00...0x06, 0x0e...0x1a, 0x1c...0x1f => {}, // other controls: ignore
+        0x00...0x07, 0x0e...0x1a, 0x1c...0x1f => {}, // BEL and other C0: ignore
         else => self.text(b),                 // 0x20+ : printable text
     }
 }
 ```
 
-Note Zig's **range patterns** (`0x00...0x06`) — they make a byte-classifying
+Note Zig's **range patterns** (`0x00...0x07`) — they make a byte-classifying
 `switch` read almost like the spec tables. And the compiler checks the arms
 don't overlap: an earlier version of this file listed `0x1b` *and* a range that
 included `0x1b`, and the build failed with "duplicate switch value". That's the
@@ -266,7 +265,7 @@ The simplest path, and the one the automated test uses:
 
 ```zig
 while (true) switch (sys.read(child.master, &buf)) {
-    .data => |n| parser.feed(buf[0..n]),  // feed bytes through the parser
+    .data => |n| parser.feed(&grid, buf[0..n]), // bytes → parser → grid
     .again => {},
     .eof => break,                        // child exited
 };
@@ -480,7 +479,9 @@ your own programs: push policy into a dependency-free core, keep the platform
 glue at the edge.
 
 Laying out four panes is just arithmetic (`paneRect`): split the cell grid into
-quadrants with a one-cell separator cross. Spatial focus movement treats the
+quadrants with a one-cell separator cross. Because none of it touches X, the
+tests at the bottom of `Mux.zig` build a `Mux` by hand and check the layout and
+focus movement without spawning anything. Spatial focus movement treats the
 focus index as `(row, col)` and clamps. The focused pane shows a green corner
 digit; a pane that produced output while unfocused goes yellow — that's your
 "which agent is working" cue.

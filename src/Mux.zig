@@ -2,7 +2,7 @@
 //!
 //! This is the "application brain". It owns the array of `Session`s (one
 //! terminal per pane), tracks which pane is focused, and runs a small modal
-//! state machine — exactly like copy mode, but generalised:
+//! state machine:
 //!
 //!   normal : keystrokes go to the focused pane's child
 //!   copy   : keystrokes drive a text selection (Ctrl+Shift+Space to enter)
@@ -13,7 +13,7 @@
 //! `Action` telling it what (if anything) the outside world must do — really
 //! just "put this text on the clipboard". Everything else Mux does itself.
 //! Keeping X out of here means this file is plain logic: no cycle with the
-//! backend, and the layout maths could even be unit-tested.
+//! backend, and the layout and focus logic is unit-tested below.
 
 const std = @import("std");
 const Grid = @import("Grid.zig");
@@ -30,10 +30,7 @@ pub const Rect = struct { x: u16, y: u16, cols: u16, rows: u16 };
 /// get a `code`; letter/digit keys also carry their base character in `ch`
 /// (lowercased, modifier-independent) so chords like Ctrl+Shift+W still work
 /// even though Ctrl mangles the typed bytes.
-pub const KeyCode = enum {
-    char, enter, escape, tab, backspace, space,
-    up, down, left, right, home, end, page_up, page_down, delete, other,
-};
+pub const KeyCode = enum { char, enter, escape, tab, backspace, space, up, down, left, right, home, end, page_up, page_down, delete, other };
 
 pub const KeyEvent = struct {
     code: KeyCode = .other,
@@ -77,12 +74,10 @@ pub fn init(allocator: std.mem.Allocator, argv: []const [*:0]const u8, count: us
         .total_cols = cols,
         .total_rows = rows,
     };
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
+    for (0..count) |i| {
         const r = self.paneRect(i);
         self.sessions[i] = Session.init(allocator, argv, r.rows, r.cols) catch |err| {
-            var j: usize = 0;
-            while (j < i) : (j += 1) self.sessions[j].deinit();
+            for (self.sessions[0..i]) |*s| s.deinit();
             return err;
         };
     }
@@ -90,16 +85,16 @@ pub fn init(allocator: std.mem.Allocator, argv: []const [*:0]const u8, count: us
 }
 
 pub fn deinit(self: *Mux) void {
-    var i: usize = 0;
-    while (i < self.count) : (i += 1) self.sessions[i].deinit();
+    for (self.panes()) |*s| s.deinit();
+}
+
+/// The live sessions, one per pane.
+pub fn panes(self: *Mux) []Session {
+    return self.sessions[0..self.count];
 }
 
 pub fn focused(self: *Mux) *Session {
     return &self.sessions[self.focus];
-}
-
-pub fn master(self: *Mux, i: usize) std.posix.fd_t {
-    return self.sessions[i].child.master;
 }
 
 /// Read pane `i`'s output; flag activity if it isn't the focused pane.
@@ -110,10 +105,7 @@ pub fn pumpPane(self: *Mux, i: usize) Session.Pumped {
 }
 
 pub fn allDead(self: *Mux) bool {
-    var i: usize = 0;
-    while (i < self.count) : (i += 1) {
-        if (self.sessions[i].alive) return false;
-    }
+    for (self.panes()) |s| if (s.alive) return false;
     return true;
 }
 
@@ -152,10 +144,9 @@ pub fn sepRow(self: *const Mux) u16 {
 pub fn resize(self: *Mux, cols: u16, rows: u16) void {
     self.total_cols = cols;
     self.total_rows = rows;
-    var i: usize = 0;
-    while (i < self.count) : (i += 1) {
+    for (self.panes(), 0..) |*s, i| {
         const r = self.paneRect(i);
-        self.sessions[i].resize(r.rows, r.cols);
+        s.resize(r.rows, r.cols);
     }
 }
 
@@ -182,7 +173,7 @@ pub fn handleKey(self: *Mux, kev: KeyEvent) Action {
 }
 
 fn keyNormal(self: *Mux, kev: KeyEvent, r: Rect) Action {
-    // Enter copy mode (like before) on the focused pane.
+    // Enter copy mode on the focused pane.
     if (kev.ctrl and kev.shift and kev.code == .space) {
         const g = &self.focused().grid;
         self.sel.enter(@min(g.cx, r.cols - 1), @min(g.cy, r.rows - 1));
@@ -215,11 +206,7 @@ fn sendToChild(self: *Mux, kev: KeyEvent) void {
 }
 
 fn keyCopy(self: *Mux, kev: KeyEvent, r: Rect) Action {
-    if (kev.code == .escape or kev.ch == 'q') {
-        self.sel.cancel();
-        self.mode = .normal;
-        return .redraw;
-    }
+    if (kev.code == .escape or kev.ch == 'q') return self.leaveCopy(null);
     if (kev.ch == 'h' or kev.code == .left) self.sel.move(-1, 0, r.cols, r.rows);
     if (kev.ch == 'l' or kev.code == .right) self.sel.move(1, 0, r.cols, r.rows);
     if (kev.ch == 'k' or kev.code == .up) self.sel.move(0, -1, r.cols, r.rows);
@@ -227,19 +214,17 @@ fn keyCopy(self: *Mux, kev: KeyEvent, r: Rect) Action {
     if (kev.ch == '0' or kev.code == .home) self.sel.cx = 0;
     if (kev.code == .end) self.sel.cx = r.cols - 1;
     if (kev.code == .space or kev.ch == 'v') self.sel.toggleMark();
-    if (kev.ch == 'y' or kev.code == .enter) {
-        if (self.sel.bounds() != null) {
-            const text = self.sel.extract(&self.focused().grid, self.allocator) catch {
-                self.sel.cancel();
-                self.mode = .normal;
-                return .redraw;
-            };
-            self.sel.cancel();
-            self.mode = .normal;
-            return .{ .copy = text };
-        }
+    if ((kev.ch == 'y' or kev.code == .enter) and self.sel.bounds() != null) {
+        return self.leaveCopy(self.sel.extract(&self.focused().grid, self.allocator) catch null);
     }
     return .redraw;
+}
+
+/// Leave copy mode, handing `text` (if any) to the backend's clipboard.
+fn leaveCopy(self: *Mux, text: ?[]const u8) Action {
+    self.sel.cancel();
+    self.mode = .normal;
+    return if (text) |t| .{ .copy = t } else .redraw;
 }
 
 fn keyPane(self: *Mux, kev: KeyEvent) Action {
@@ -275,4 +260,38 @@ fn moveFocus(self: *Mux, dir: Dir) void {
         .down => row = @min(1, row + 1),
     }
     self.setFocus(row * 2 + col);
+}
+
+// --- tests ----------------------------------------------------------------
+// These build a Mux by hand (no `init`, so no child processes) and only touch
+// the layout and focus logic.
+
+const testing = std.testing;
+
+test "four panes tile the window around a one-cell gap" {
+    const m: Mux = .{ .allocator = testing.allocator, .count = 4, .total_cols = 81, .total_rows = 25 };
+    try testing.expectEqual(Rect{ .x = 0, .y = 0, .cols = 40, .rows = 12 }, m.paneRect(0));
+    try testing.expectEqual(Rect{ .x = 41, .y = 0, .cols = 40, .rows = 12 }, m.paneRect(1));
+    try testing.expectEqual(Rect{ .x = 0, .y = 13, .cols = 40, .rows = 12 }, m.paneRect(2));
+    try testing.expectEqual(Rect{ .x = 41, .y = 13, .cols = 40, .rows = 12 }, m.paneRect(3));
+    try testing.expectEqual(@as(u16, 40), m.sepCol());
+    try testing.expectEqual(@as(u16, 12), m.sepRow());
+}
+
+test "one pane fills the window" {
+    const m: Mux = .{ .allocator = testing.allocator, .count = 1, .total_cols = 80, .total_rows = 24 };
+    try testing.expectEqual(Rect{ .x = 0, .y = 0, .cols = 80, .rows = 24 }, m.paneRect(0));
+}
+
+test "focus moves around the 2x2 grid and stops at the edges" {
+    var m: Mux = .{ .allocator = testing.allocator, .count = 4, .total_cols = 80, .total_rows = 24 };
+    m.moveFocus(.right);
+    try testing.expectEqual(@as(usize, 1), m.focus);
+    m.moveFocus(.right); // already at the right edge
+    try testing.expectEqual(@as(usize, 1), m.focus);
+    m.moveFocus(.down);
+    try testing.expectEqual(@as(usize, 3), m.focus);
+    m.moveFocus(.left);
+    m.moveFocus(.up);
+    try testing.expectEqual(@as(usize, 0), m.focus);
 }

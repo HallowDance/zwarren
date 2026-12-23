@@ -38,8 +38,8 @@ pub const ReadResult = union(enum) {
 pub fn read(fd: posix.fd_t, buf: []u8) ReadResult {
     const n = posix.read(fd, buf) catch |err| switch (err) {
         error.WouldBlock => return .again,
-        // EIO on a PTY master means the slave side closed (child exited).
-        error.InputOutput => return .eof,
+        // Anything else is fatal for this fd. In particular EIO on a PTY
+        // master means the slave side closed (the child exited).
         else => return .eof,
     };
     if (n == 0) return .eof;
@@ -80,10 +80,12 @@ pub fn getWinSize(fd: posix.fd_t) WinSize {
 /// makes the kernel send SIGWINCH to the child, so programs like the shell
 /// know to reflow. Used by the GUI backend when its window is resized.
 pub fn setWinSize(fd: posix.fd_t, size: WinSize) void {
-    var ws: c.struct_winsize = std.mem.zeroes(c.struct_winsize);
-    ws.ws_row = size.rows;
-    ws.ws_col = size.cols;
+    var ws = toC(size);
     _ = c.ioctl(fd, c.TIOCSWINSZ, &ws);
+}
+
+fn toC(size: WinSize) c.struct_winsize {
+    return .{ .ws_row = size.rows, .ws_col = size.cols, .ws_xpixel = 0, .ws_ypixel = 0 };
 }
 
 /// Look up an environment variable, returning a Zig slice or null.
@@ -107,10 +109,7 @@ pub const Child = struct {
 /// stdin/stdout/stderr. So the parent just gets a master fd, and the child only
 /// has to exec the program.
 pub fn spawn(argv: []const [*:0]const u8, size: WinSize) !Child {
-    var ws: c.struct_winsize = std.mem.zeroes(c.struct_winsize);
-    ws.ws_row = size.rows;
-    ws.ws_col = size.cols;
-
+    var ws = toC(size);
     var master: c_int = undefined;
     const pid = c.forkpty(&master, null, null, &ws);
     if (pid < 0) return error.ForkFailed;

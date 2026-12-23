@@ -68,6 +68,7 @@ a_targets: c.Atom = 0,
 
 pub fn open(allocator: std.mem.Allocator, font_name: [*:0]const u8, title: [*:0]const u8, cols: u16, rows: u16) !Window {
     const dpy = c.XOpenDisplay(null) orelse return error.NoDisplay;
+    errdefer _ = c.XCloseDisplay(dpy); // also frees every server-side resource
     const screen = c.XDefaultScreen(dpy);
     const visual = c.XDefaultVisual(dpy, screen) orelse return error.NoVisual;
     const cmap = c.XDefaultColormap(dpy, screen);
@@ -130,8 +131,7 @@ pub fn close(self: *Window) void {
     c.XftDrawDestroy(self.draw);
     _ = c.XFreePixmap(self.dpy, self.pixmap);
     _ = c.XFreeGC(self.dpy, self.gc);
-    var fi: usize = 0;
-    while (fi < self.fb_count) : (fi += 1) c.XftFontClose(self.dpy, self.fallbacks[fi]);
+    for (self.fallbacks[0..self.fb_count]) |fb| c.XftFontClose(self.dpy, fb);
     c.XftFontClose(self.dpy, self.font);
     _ = c.XCloseDisplay(self.dpy);
 }
@@ -193,20 +193,25 @@ fn initColors(self: *Window) void {
     self.allocColor(0x10, 0x10, 0x10, &self.def_bg);
 }
 
-fn resolve(self: *Window, color: Grid.Color, is_fg: bool, bold: bool, tmp: *c.XftColor, is_tmp: *bool) *c.XftColor {
-    is_tmp.* = false;
+/// A colour ready to draw with. Default and palette colours are allocated once
+/// up front; true colours are allocated on the spot and must be `release`d.
+const Ink = struct { color: c.XftColor, owned: bool = false };
+
+/// Turn a cell colour into an Xft colour. Bold brightens the 8 basic colours.
+fn ink(self: *Window, color: Grid.Color, is_fg: bool, bold: bool) Ink {
     switch (color) {
-        .default => return if (is_fg) &self.def_fg else &self.def_bg,
-        .indexed => |idx| {
-            const i: usize = if (bold and idx < 8) idx + 8 else idx;
-            return &self.palette[i];
-        },
+        .default => return .{ .color = if (is_fg) self.def_fg else self.def_bg },
+        .indexed => |idx| return .{ .color = self.palette[if (bold and idx < 8) idx + 8 else idx] },
         .rgb => |v| {
-            self.allocColor(v.r, v.g, v.b, tmp);
-            is_tmp.* = true;
-            return tmp;
+            var out: Ink = .{ .color = undefined, .owned = true };
+            self.allocColor(v.r, v.g, v.b, &out.color);
+            return out;
         },
     }
+}
+
+fn release(self: *Window, in: *Ink) void {
+    if (in.owned) c.XftColorFree(self.dpy, self.visual, self.cmap, &in.color);
 }
 
 // --- font fallback --------------------------------------------------------
@@ -217,10 +222,8 @@ fn resolve(self: *Window, color: Grid.Color, is_fg: bool, bold: bool, tmp: *c.Xf
 fn fontFor(self: *Window, cp: u21) *c.XftFont {
     const ch32: c.FcChar32 = cp;
     if (c.XftCharExists(self.dpy, self.font, ch32) != 0) return self.font;
-
-    var i: usize = 0;
-    while (i < self.fb_count) : (i += 1) {
-        if (c.XftCharExists(self.dpy, self.fallbacks[i], ch32) != 0) return self.fallbacks[i];
+    for (self.fallbacks[0..self.fb_count]) |fb| {
+        if (c.XftCharExists(self.dpy, fb, ch32) != 0) return fb;
     }
     if (self.fb_count >= self.fallbacks.len) return self.font;
 
@@ -259,8 +262,7 @@ pub fn render(self: *Window, mux: *Mux) void {
     // Clear the whole off-screen buffer, then draw the frame into it.
     c.XftDrawRect(self.draw, &self.def_bg, 0, 0, self.pix_w, self.pix_h);
 
-    var i: usize = 0;
-    while (i < mux.count) : (i += 1) self.drawPane(mux, i);
+    for (0..mux.count) |i| self.drawPane(mux, i);
     self.drawSeparators(mux);
 
     // Blit the finished frame to the window in one operation — no flicker.
@@ -273,13 +275,13 @@ fn drawPane(self: *Window, mux: *Mux, i: usize) void {
     const s = &mux.sessions[i];
     const focused = (i == mux.focus);
 
-    var ry: u16 = 0;
-    while (ry < r.rows) : (ry += 1) {
-        var rx: u16 = 0;
-        while (rx < r.cols) : (rx += 1) {
-            const cell = s.grid.visibleAt(rx, ry);
-            const invert = focused and mux.mode == .copy and mux.sel.contains(rx, ry);
-            self.drawCell(r.x + rx, r.y + ry, cell, invert);
+    const selecting = focused and mux.mode == .copy;
+    for (0..r.rows) |ry_| {
+        const ry: u16 = @intCast(ry_);
+        for (0..r.cols) |rx_| {
+            const rx: u16 = @intCast(rx_);
+            const invert = selecting and mux.sel.contains(rx, ry);
+            self.drawCell(r.x + rx, r.y + ry, s.grid.visibleAt(rx, ry), invert);
         }
     }
 
@@ -301,48 +303,48 @@ fn drawPane(self: *Window, mux: *Mux, i: usize) void {
     }
 }
 
+/// The pixel position of the top-left corner of cell (x, y).
+const Point = struct { x: c_int, y: c_int };
+
+fn cellOrigin(self: *Window, x: u16, y: u16) Point {
+    return .{ .x = @as(c_int, x) * self.cw, .y = @as(c_int, y) * self.ch };
+}
+
 /// Draw one cell. `invert` swaps fg/bg (used for the cursor and selection).
 fn drawCell(self: *Window, x: u16, y: u16, cell: Grid.Cell, invert: bool) void {
-    const px: c_int = @as(c_int, @intCast(x)) * self.cw;
-    const py: c_int = @as(c_int, @intCast(y)) * self.ch;
-
+    const at = self.cellOrigin(x, y);
     const swap = cell.pen.reverse != invert;
-    var fg_c = cell.pen.fg;
-    var bg_c = cell.pen.bg;
-    if (swap) {
-        const t = fg_c;
-        fg_c = bg_c;
-        bg_c = t;
-    }
+    const fg_c = if (swap) cell.pen.bg else cell.pen.fg;
+    const bg_c = if (swap) cell.pen.fg else cell.pen.bg;
 
-    var tmp_bg: c.XftColor = undefined;
-    var bg_tmp = false;
-    const bg = self.resolve(bg_c, false, false, &tmp_bg, &bg_tmp);
-    if (swap or cell.pen.bg != .default) {
-        c.XftDrawRect(self.draw, bg, px, py, self.cw, self.ch);
+    // The whole buffer was already cleared to the default background, so only
+    // paint cells whose background differs from it.
+    if (bg_c != .default or swap) {
+        var bg = self.ink(bg_c, false, false);
+        defer self.release(&bg);
+        c.XftDrawRect(self.draw, &bg.color, at.x, at.y, self.cw, self.ch);
     }
-    if (bg_tmp) c.XftColorFree(self.dpy, self.visual, self.cmap, &tmp_bg);
 
     if (cell.cp != ' ' and cell.cp != 0) {
-        var tmp_fg: c.XftColor = undefined;
-        var fg_tmp = false;
-        const fg = self.resolve(fg_c, true, cell.pen.bold, &tmp_fg, &fg_tmp);
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cell.cp, &buf) catch return;
-        c.XftDrawStringUtf8(self.draw, fg, self.fontFor(cell.cp), px, py + self.ascent, &buf, @intCast(n));
-        if (fg_tmp) c.XftColorFree(self.dpy, self.visual, self.cmap, &tmp_fg);
+        var fg = self.ink(fg_c, true, cell.pen.bold);
+        defer self.release(&fg);
+        self.drawChar(at, cell.cp, &fg.color);
     }
 }
 
 /// Draw a single glyph in a fixed palette colour over the default background.
-/// Used for separators and the pane status digits.
+/// Used for the pane status digits.
 fn drawGlyph(self: *Window, x: u16, y: u16, cp: u21, color_idx: usize) void {
-    const px: c_int = @as(c_int, @intCast(x)) * self.cw;
-    const py: c_int = @as(c_int, @intCast(y)) * self.ch;
-    c.XftDrawRect(self.draw, &self.def_bg, px, py, self.cw, self.ch);
+    const at = self.cellOrigin(x, y);
+    c.XftDrawRect(self.draw, &self.def_bg, at.x, at.y, self.cw, self.ch);
+    self.drawChar(at, cp, &self.palette[color_idx]);
+}
+
+/// Draw `cp` with its baseline in the cell whose top-left corner is `at`.
+fn drawChar(self: *Window, at: Point, cp: u21, color: *const c.XftColor) void {
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
-    c.XftDrawStringUtf8(self.draw, &self.palette[color_idx], self.fontFor(cp), px, py + self.ascent, &buf, @intCast(n));
+    c.XftDrawStringUtf8(self.draw, color, self.fontFor(cp), at.x, at.y + self.ascent, &buf, @intCast(n));
 }
 
 fn drawSeparators(self: *Window, mux: *Mux) void {
@@ -350,8 +352,9 @@ fn drawSeparators(self: *Window, mux: *Mux) void {
     // Solid filled lines down/across the middle of the separator cells. Filling
     // a thin rectangle gives a continuous line; stacking '│' glyphs left gaps
     // between rows that looked dashed.
-    const vx: c_int = @as(c_int, @intCast(mux.sepCol())) * self.cw + @divTrunc(self.cw, 2);
-    const hy: c_int = @as(c_int, @intCast(mux.sepRow())) * self.ch + @divTrunc(self.ch, 2);
+    const corner = self.cellOrigin(mux.sepCol(), mux.sepRow());
+    const vx = corner.x + self.cw / 2;
+    const hy = corner.y + self.ch / 2;
     c.XftDrawRect(self.draw, &self.palette[8], vx, 0, 1, self.pix_h);
     c.XftDrawRect(self.draw, &self.palette[8], 0, hy, self.pix_w, 1);
 }
@@ -380,8 +383,7 @@ pub fn pump(self: *Window, mux: *Mux) Event {
                 }
             },
             c.KeyPress => {
-                const kev = self.decodeKey(&ev.xkey);
-                switch (mux.handleKey(kev)) {
+                switch (mux.handleKey(decodeKey(&ev.xkey))) {
                     .none => {},
                     .redraw => redraw = true,
                     .copy => |text| {
@@ -403,8 +405,7 @@ pub fn pump(self: *Window, mux: *Mux) Event {
 }
 
 /// Decode an X key event into the backend-neutral `KeyEvent`.
-fn decodeKey(self: *Window, key: *c.XKeyEvent) Mux.KeyEvent {
-    _ = self;
+fn decodeKey(key: *c.XKeyEvent) Mux.KeyEvent {
     var kev: Mux.KeyEvent = .{};
     const ks = c.XLookupKeysym(key, 0);
 

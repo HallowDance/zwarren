@@ -1,19 +1,23 @@
 //! main.zig — wiring it all together.
 //!
 //! The pieces:
-//!   sys.zig     talks to the OS (spawn a child on a PTY, read/write fds)
-//!   Grid.zig    the model of the screen
-//!   Parser.zig  turns the child's byte stream into Grid operations
+//!   sys.zig      talks to the OS (spawn a child on a PTY, read/write fds)
+//!   Grid.zig     the model of the screen
+//!   Parser.zig   turns the child's byte stream into Grid operations
+//!   Session.zig  one pane: child + grid + parser
+//!   Mux.zig      panes, focus and key modes for the windowed backends
+//!   x11.zig      our own window, drawn with Xft
 //!
 //! main.zig is the conductor. It spawns a child on a pseudoterminal, then runs
 //! an event loop: bytes from the child go through the parser into the grid and
-//! get drawn; keystrokes from the user go back to the child. There are two
-//! modes:
+//! get drawn; keystrokes from the user go back to the child. The modes:
 //!
-//!   zwarren                 run your $SHELL interactively
-//!   zwarren ls -l           run a command interactively
+//!   zwarren                 run your $SHELL, drawn into the current terminal
+//!   zwarren ls -l           same, with a command
 //!   zwarren --dump ls -l    headless: run a command, then print the final screen
-//!                         as plain text and exit (no escape codes, no raw mode)
+//!                           as plain text and exit (no escape codes, no raw mode)
+//!   zwarren --gui           own X11 window, one pane
+//!   zwarren --quad          own X11 window, four panes in a 2x2 grid
 //!
 //! The `--dump` mode is the one to start with when learning: it exercises the
 //! PTY + parser + grid without any of the interactive-terminal trickery, and it
@@ -29,6 +33,13 @@ const Mux = @import("Mux.zig");
 
 const Mode = enum { interactive, dump, gui, quad };
 
+/// The command-line flags that pick a mode. Only recognised as the first argument.
+const mode_flags = std.StaticStringMap(Mode).initComptime(.{
+    .{ "--dump", .dump },
+    .{ "--gui", .gui },
+    .{ "--quad", .quad },
+});
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -41,24 +52,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var argv_buf: [64][*:0]const u8 = undefined;
     var argc: usize = 0;
     var mode: Mode = .interactive;
-    var first = true;
     while (args.next()) |arg| {
-        if (first and std.mem.eql(u8, arg, "--dump")) {
-            mode = .dump;
-            first = false;
-            continue;
+        if (argc == 0 and mode == .interactive) {
+            if (mode_flags.get(arg)) |m| {
+                mode = m;
+                continue;
+            }
         }
-        if (first and std.mem.eql(u8, arg, "--gui")) {
-            mode = .gui;
-            first = false;
-            continue;
-        }
-        if (first and std.mem.eql(u8, arg, "--quad")) {
-            mode = .quad;
-            first = false;
-            continue;
-        }
-        first = false;
         if (argc < argv_buf.len) {
             argv_buf[argc] = arg.ptr;
             argc += 1;
@@ -66,23 +66,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     // With no command, run the user's shell.
-    var shell_buf: [1][*:0]const u8 = undefined;
-    var argv: []const [*:0]const u8 = argv_buf[0..argc];
     if (argc == 0) {
-        const shell = sys.getenv("SHELL") orelse "/bin/sh";
-        shell_buf[0] = shell.ptr;
-        argv = shell_buf[0..1];
+        const shell: [:0]const u8 = sys.getenv("SHELL") orelse "/bin/sh";
+        argv_buf[0] = shell.ptr;
+        argc = 1;
     }
+    const argv = argv_buf[0..argc];
 
-    // The windowed backends manage their own size, so they open the window
-    // first and spawn children to match. --gui is one pane, --quad is a 2×2.
-    if (mode == .gui) {
-        try runMux(allocator, argv, 1);
-        return;
-    }
-    if (mode == .quad) {
-        try runMux(allocator, argv, 4);
-        return;
+    switch (mode) {
+        // The windowed backends manage their own size, so they open the window
+        // first and spawn children to match.
+        .gui => return runMux(allocator, argv, 1),
+        .quad => return runMux(allocator, argv, 4),
+        .dump, .interactive => {},
     }
 
     const size = sys.getWinSize(0);
@@ -90,7 +86,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var grid = try Grid.init(allocator, size.rows, size.cols);
     defer grid.deinit();
-    var parser = Parser.init();
+    var parser: Parser = .{};
 
     switch (mode) {
         .dump => try runDump(allocator, &grid, &parser, child),
@@ -119,34 +115,33 @@ fn runMux(allocator: std.mem.Allocator, argv: []const [*:0]const u8, count: usiz
     var mux = try Mux.init(allocator, argv, count, cells.cols, cells.rows);
     defer mux.deinit();
 
-    // We poll every pane's PTY master plus the X connection, all at once.
-    var fds: [5]posix.pollfd = undefined;
-    var nfds: usize = 0;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        fds[nfds] = .{ .fd = mux.master(i), .events = posix.POLL.IN, .revents = 0 };
-        nfds += 1;
-    }
-    const xfd_index = nfds;
-    fds[nfds] = .{ .fd = win.fd(), .events = posix.POLL.IN, .revents = 0 };
-    nfds += 1;
+    // We poll every pane's PTY master plus the X connection, all at once: the
+    // first `count` entries are panes, the one after them is X.
+    var fds_buf: [5]posix.pollfd = undefined;
+    const fds = fds_buf[0 .. count + 1];
+    for (mux.panes(), fds[0..count]) |s, *pfd| pfd.* = pollIn(s.child.master);
+    fds[count] = pollIn(win.fd());
 
     win.render(&mux);
     while (true) {
-        _ = posix.poll(fds[0..nfds], -1) catch break;
+        _ = posix.poll(fds, -1) catch break;
 
         var dirty = false;
-        i = 0;
-        while (i < count) : (i += 1) {
-            if (fds[i].revents & posix.POLL.IN != 0) {
-                switch (mux.pumpPane(i)) {
-                    .data, .dead => dirty = true,
-                    .idle => {},
-                }
+        for (fds[0..count], 0..) |*pfd, i| {
+            // When a child exits, its PTY reports HUP (often without IN). The
+            // read then fails, which is how the pane learns it is dead.
+            if (pfd.revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR) == 0) continue;
+            switch (mux.pumpPane(i)) {
+                .data => dirty = true,
+                .dead => {
+                    dirty = true;
+                    pfd.fd = -1; // poll ignores negative fds; stop watching it
+                },
+                .idle => {},
             }
         }
 
-        if (fds[xfd_index].revents & posix.POLL.IN != 0) {
+        if (fds[count].revents & posix.POLL.IN != 0) {
             const ev = win.pump(&mux);
             if (ev.resized) |sz| {
                 mux.resize(sz.cols, sz.rows);
@@ -159,8 +154,11 @@ fn runMux(allocator: std.mem.Allocator, argv: []const [*:0]const u8, count: usiz
         if (mux.allDead()) break;
     }
 
-    i = 0;
-    while (i < count) : (i += 1) mux.sessions[i].reap();
+    for (mux.panes()) |*s| s.reap();
+}
+
+fn pollIn(fd: posix.fd_t) posix.pollfd {
+    return .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
 }
 
 // --- headless dump mode ---------------------------------------------------
@@ -192,39 +190,31 @@ fn runDump(
 /// Render the grid as plain UTF-8 text: each row trimmed of trailing spaces,
 /// and trailing blank rows dropped. Caller owns the returned buffer.
 fn gridToText(allocator: std.mem.Allocator, grid: *Grid) ![]u8 {
-    var out = std.array_list.Managed(u8).init(allocator);
-    defer out.deinit(); // we return an independent copy below
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
 
-    var last_nonblank_row: i64 = -1;
-    var y: u16 = 0;
-    while (y < grid.rows) : (y += 1) {
-        // Find the last non-space column on this row.
-        var last_col: i64 = -1;
-        var x: u16 = 0;
-        while (x < grid.cols) : (x += 1) {
-            if (grid.at(x, y).cp != ' ') last_col = x;
-        }
-        if (last_col >= 0) last_nonblank_row = y;
-
-        x = 0;
-        while (x <= last_col) : (x += 1) {
+    var end: usize = 0; // length of the output up to the last non-blank row
+    for (0..grid.rows) |y| {
+        const line_begin = out.items.len;
+        for (0..grid.cols) |x| {
             var enc: [4]u8 = undefined;
-            const cp = grid.at(x, y).cp;
-            const n = std.unicode.utf8Encode(if (cp < 0x20) ' ' else cp, &enc) catch 1;
-            try out.appendSlice(enc[0..n]);
+            const n = encode(grid.at(@intCast(x), @intCast(y)).cp, &enc);
+            try out.appendSlice(allocator, enc[0..n]);
         }
-        try out.append('\n');
+        const line = std.mem.trimEnd(u8, out.items[line_begin..], " ");
+        out.shrinkRetainingCapacity(line_begin + line.len);
+        try out.append(allocator, '\n');
+        if (line.len > 0) end = out.items.len;
     }
 
-    // Trim trailing blank lines (keep one newline at the very end).
-    var items = out.items;
-    var keep = items.len;
-    var row: i64 = @intCast(grid.rows);
-    while (row - 1 > last_nonblank_row and keep > 0) : (row -= 1) {
-        keep -= 1; // drop one trailing '\n'
-    }
-    items = items[0..keep];
-    return allocator.dupe(u8, items);
+    out.shrinkRetainingCapacity(end);
+    return out.toOwnedSlice(allocator);
+}
+
+/// UTF-8 encode a cell's code point into `buf`, returning the length. Control
+/// characters (which never belong on screen) come out as a space.
+fn encode(cp: u21, buf: *[4]u8) usize {
+    return std.unicode.utf8Encode(if (cp < 0x20) ' ' else cp, buf) catch 1;
 }
 
 // --- interactive mode -----------------------------------------------------
@@ -295,22 +285,18 @@ fn render(frame: []u8, grid: *Grid) void {
     w.str("\x1b[H"); // cursor home on the host terminal
 
     var prev: ?Grid.Pen = null;
-    var y: u16 = 0;
-    while (y < grid.rows) : (y += 1) {
+    for (0..grid.rows) |y| {
         if (y > 0) w.str("\r\n");
-        var x: u16 = 0;
-        while (x < grid.cols) : (x += 1) {
-            const cell = grid.at(x, y).*;
-            // Only emit a new SGR sequence when the pen actually changes — a
-            // small but worthwhile optimisation that also shortens the frame.
-            if (prev == null or !penEql(prev.?, cell.pen)) {
+        for (0..grid.cols) |x| {
+            const cell = grid.at(@intCast(x), @intCast(y)).*;
+            // Only emit a new SGR sequence when the pen actually changes; this
+            // also keeps the frame short.
+            if (prev == null or !std.meta.eql(prev.?, cell.pen)) {
                 emitPen(&w, cell.pen);
                 prev = cell.pen;
             }
             var enc: [4]u8 = undefined;
-            const cp = if (cell.cp < 0x20) @as(u21, ' ') else cell.cp;
-            const n = std.unicode.utf8Encode(cp, &enc) catch 1;
-            w.str(enc[0..n]);
+            w.str(enc[0..encode(cell.cp, &enc)]);
         }
     }
     w.str("\x1b[0m"); // reset attributes
@@ -318,10 +304,6 @@ fn render(frame: []u8, grid: *Grid) void {
     w.fmt("\x1b[{d};{d}H", .{ grid.cy + 1, grid.cx + 1 });
 
     sys.writeAll(1, w.written());
-}
-
-fn penEql(a: Grid.Pen, b: Grid.Pen) bool {
-    return std.meta.eql(a, b);
 }
 
 /// Translate a Pen into an SGR escape sequence on the host terminal. Because
@@ -340,6 +322,7 @@ fn emitPen(w: *Appender, pen: Grid.Pen) void {
 }
 
 fn emitColor(w: *Appender, color: Grid.Color, fg: bool) void {
+    const extended: u16 = if (fg) 38 else 48;
     switch (color) {
         .default => {},
         .indexed => |idx| {
@@ -348,10 +331,10 @@ fn emitColor(w: *Appender, color: Grid.Color, fg: bool) void {
             } else if (idx < 16) {
                 w.fmt(";{d}", .{@as(u16, if (fg) 90 else 100) + (idx - 8)});
             } else {
-                w.fmt(";{d};5;{d}", .{ @as(u16, if (fg) 38 else 48), idx });
+                w.fmt(";{d};5;{d}", .{ extended, idx });
             }
         },
-        .rgb => |c| w.fmt(";{d};2;{d};{d};{d}", .{ @as(u16, if (fg) 38 else 48), c.r, c.g, c.b }),
+        .rgb => |c| w.fmt(";{d};2;{d};{d};{d}", .{ extended, c.r, c.g, c.b }),
     }
 }
 
@@ -405,5 +388,6 @@ fn restoreMode(orig: posix.termios) void {
 test {
     _ = Grid;
     _ = Parser;
+    _ = Mux;
     _ = @import("Select.zig");
 }
