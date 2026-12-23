@@ -54,6 +54,7 @@ pub const Cell = struct {
 /// the absolute index of the live screen's top row — so converting between the
 /// two is one subtraction (see `imageScreenRow`).
 pub const Image = struct {
+    id: u64, // unique, never reused — lets the frontend cache scaled pixels
     anchor: u64, // absolute row of the image's top edge
     col: u16, // starting column
     cols: u16, // width in cells
@@ -97,6 +98,7 @@ view: usize = 0,
 // scratch buffer the parser fills with an OSC sequence's body (an image can be
 // hundreds of KB of base64, too big to keep on the parser's stack).
 images: std.ArrayList(Image) = .empty,
+next_image_id: u64 = 0, // hands out Image.id; only ever increases
 scrolled_total: u64 = 0,
 cell_px_w: u16 = 0,
 cell_px_h: u16 = 0,
@@ -392,6 +394,7 @@ pub fn placeImage(self: *Grid, px_w: u32, px_h: u32, rgba: []u8, want_cols: ?u16
     const fit = self.imageCells(px_w, px_h, want_cols, want_rows);
     self.pruneImages(); // make room / drop anything already gone
     try self.images.append(self.allocator, .{
+        .id = self.next_image_id,
         .anchor = self.scrolled_total + self.cy,
         .col = self.cx,
         .cols = fit.cols,
@@ -400,6 +403,7 @@ pub fn placeImage(self: *Grid, px_w: u32, px_h: u32, rgba: []u8, want_cols: ?u16
         .px_h = px_h,
         .rgba = rgba,
     });
+    self.next_image_id += 1;
 
     // Reserve vertical space: drop to column 0 and feed one line per image row,
     // scrolling the screen as needed (which also moves the image up with it,

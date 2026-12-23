@@ -21,6 +21,16 @@ const c = @import("c");
 
 pub const CellSize = struct { rows: u16, cols: u16 };
 
+/// One cached, fully-scaled image: pixels packed for the X visual, sized to the
+/// `w`x`h` box it was scaled to. `pixels` is owned by the Window.
+const ImageCacheEntry = struct {
+    id: u64 = 0,
+    w: i64 = 0,
+    h: i64 = 0,
+    pixels: []u32 = &.{},
+};
+const image_cache_len = 8;
+
 /// What one `pump` observed for the main loop.
 pub const Event = struct {
     redraw: bool,
@@ -59,6 +69,13 @@ def_bg: c.XftColor,
 // — e.g. the powerline/Nerd-Font symbols in a fancy zsh prompt.
 fallbacks: [16]*c.XftFont = undefined,
 fb_count: usize = 0,
+
+// Cache of scaled, composited image pixels, so a redraw (which happens on every
+// keystroke) doesn't re-scale every on-screen image. Keyed by the image's
+// stable id and its target pixel size; an entry is rebuilt only if that target
+// changes. A small ring is plenty — only a handful of images are ever visible.
+img_cache: [image_cache_len]ImageCacheEntry = @splat(.{}),
+cache_next: usize = 0, // round-robin eviction slot
 
 allocator: std.mem.Allocator,
 clip: []u8 = &.{},
@@ -124,6 +141,7 @@ pub fn open(allocator: std.mem.Allocator, font_name: [*:0]const u8, title: [*:0]
 }
 
 pub fn close(self: *Window) void {
+    for (&self.img_cache) |*e| if (e.pixels.len > 0) self.allocator.free(e.pixels);
     if (self.clip.len > 0) self.allocator.free(self.clip);
     for (&self.palette) |*col| c.XftColorFree(self.dpy, self.visual, self.cmap, col);
     c.XftColorFree(self.dpy, self.visual, self.cmap, &self.def_fg);
@@ -352,11 +370,12 @@ fn drawChar(self: *Window, at: Point, cp: u21, color: *const c.XftColor) void {
 
 // --- inline images --------------------------------------------------------
 
-/// Paint one inline image into the off-screen pixmap. The image is stored as
-/// RGBA pixels at its natural resolution; here we scale it (nearest-neighbour)
-/// to the cell box the grid assigned it, composite its alpha over the terminal
-/// background, and clip it to the pane and window. We build only the pixels
-/// that are actually visible, so a half-scrolled or oversized image is cheap.
+/// Paint one inline image into the off-screen pixmap. The expensive part —
+/// scaling the source pixels to the cell box and compositing their alpha over
+/// the background — is done once and cached (see `scaledImage`); here we just
+/// clip to the pane/window and blit the visible sub-rectangle straight from the
+/// cached buffer. So a redraw with an image already on screen costs one
+/// `XPutImage`, not a re-scale.
 fn drawImage(self: *Window, g: *const Grid, img: Grid.Image, r: Mux.Rect) void {
     // This pixel packing assumes a 24/32-bit TrueColor visual (the norm on
     // Linux). On anything else we skip the image rather than draw garbage.
@@ -385,37 +404,60 @@ fn drawImage(self: *Window, g: *const Grid, img: Grid.Image, r: Mux.Rect) void {
     const vy1 = @min(@min(dst_y0 + dst_h, pane_y1), @as(i64, @intCast(self.pix_h)));
     if (vx1 <= vx0 or vy1 <= vy0) return; // wholly off-screen
 
-    const vw: usize = @intCast(vx1 - vx0);
-    const vh: usize = @intCast(vy1 - vy0);
+    const pixels = self.scaledImage(img, dst_w, dst_h) orelse return;
 
-    const buf = self.allocator.alloc(u32, vw * vh) catch return;
-    defer self.allocator.free(buf);
+    // Wrap the cached buffer in an XImage (its row stride is the full scaled
+    // width) and copy out just the visible sub-rectangle. `data` points into the
+    // cache, so we null it before freeing the XImage struct.
+    const ximg = c.XCreateImage(self.dpy, self.visual, depth, c.ZPixmap, 0, @ptrCast(pixels.ptr), @intCast(dst_w), @intCast(dst_h), 32, 0) orelse return;
+    _ = c.XPutImage(
+        self.dpy,
+        self.pixmap,
+        self.gc,
+        ximg,
+        @intCast(vx0 - dst_x0), // src x within the scaled image
+        @intCast(vy0 - dst_y0), // src y
+        @intCast(vx0), // dest x on the pixmap
+        @intCast(vy0), // dest y
+        @intCast(vx1 - vx0), // width
+        @intCast(vy1 - vy0), // height
+    );
+    ximg.*.data = null;
+    if (ximg.*.f.destroy_image) |destroy| _ = destroy(ximg);
+}
+
+/// Return image `img` scaled to a `dst_w`x`dst_h` pixel buffer, packed for the
+/// X visual with alpha composited over the terminal background. Cached by
+/// (id, size): the heavy nearest-neighbour scale runs once, and later frames
+/// reuse the result. Returns null only if the buffer can't be allocated.
+fn scaledImage(self: *Window, img: Grid.Image, dst_w: i64, dst_h: i64) ?[]u32 {
+    for (self.img_cache) |e| {
+        if (e.id == img.id and e.w == dst_w and e.h == dst_h and e.pixels.len > 0) return e.pixels;
+    }
+
+    const dw: usize = @intCast(dst_w);
+    const dh: usize = @intCast(dst_h);
+    const buf = self.allocator.alloc(u32, dw * dh) catch return null;
 
     // Background to composite transparent pixels over (XftColor is 16-bit).
     const bg_r: u32 = self.def_bg.color.red >> 8;
     const bg_g: u32 = self.def_bg.color.green >> 8;
     const bg_b: u32 = self.def_bg.color.blue >> 8;
-
     // A TrueColor visual gives each channel a contiguous bit mask; the channel's
     // shift is the number of trailing zeros in its mask.
     const r_shift: u5 = @intCast(@ctz(self.visual.*.red_mask));
     const g_shift: u5 = @intCast(@ctz(self.visual.*.green_mask));
     const b_shift: u5 = @intCast(@ctz(self.visual.*.blue_mask));
 
-    const pw: i64 = img.px_w;
-    const ph: i64 = img.px_h;
-
+    const pw: usize = img.px_w;
+    const ph: usize = img.px_h;
     var dy: usize = 0;
-    while (dy < vh) : (dy += 1) {
-        // Map this output row back to a source row (nearest neighbour).
-        const off_y = (vy0 + @as(i64, @intCast(dy))) - dst_y0;
-        const sy: usize = @intCast(@min(ph - 1, @divFloor(off_y * ph, dst_h)));
+    while (dy < dh) : (dy += 1) {
+        const sy = @min(ph - 1, dy * ph / dh); // nearest-neighbour source row
         var dx: usize = 0;
-        while (dx < vw) : (dx += 1) {
-            const off_x = (vx0 + @as(i64, @intCast(dx))) - dst_x0;
-            const sx: usize = @intCast(@min(pw - 1, @divFloor(off_x * pw, dst_w)));
-
-            const sp = (sy * img.px_w + sx) * 4;
+        while (dx < dw) : (dx += 1) {
+            const sx = @min(pw - 1, dx * pw / dw);
+            const sp = (sy * pw + sx) * 4;
             const sr: u32 = img.rgba[sp];
             const sg: u32 = img.rgba[sp + 1];
             const sb: u32 = img.rgba[sp + 2];
@@ -424,20 +466,16 @@ fn drawImage(self: *Window, g: *const Grid, img: Grid.Image, r: Mux.Rect) void {
             const out_r = (sr * sa + bg_r * (255 - sa)) / 255;
             const out_g = (sg * sa + bg_g * (255 - sa)) / 255;
             const out_b = (sb * sa + bg_b * (255 - sa)) / 255;
-            buf[dy * vw + dx] = (out_r << r_shift) | (out_g << g_shift) | (out_b << b_shift);
+            buf[dy * dw + dx] = (out_r << r_shift) | (out_g << g_shift) | (out_b << b_shift);
         }
     }
 
-    // Wrap the buffer in an XImage and copy it onto the pixmap. We keep
-    // ownership of `buf` (freed by the defer above), so we null out the image's
-    // data pointer before XDestroyImage frees the XImage struct itself.
-    const ximg = c.XCreateImage(self.dpy, self.visual, depth, c.ZPixmap, 0, @ptrCast(buf.ptr), @intCast(vw), @intCast(vh), 32, 0) orelse return;
-    _ = c.XPutImage(self.dpy, self.pixmap, self.gc, ximg, 0, 0, @intCast(vx0), @intCast(vy0), @intCast(vw), @intCast(vh));
-    // Free the XImage struct but not our `buf`: null its data pointer first.
-    // (We call the destructor through the image's function table because the
-    // XDestroyImage macro doesn't survive @cImport translation.)
-    ximg.*.data = null;
-    if (ximg.*.f.destroy_image) |destroy| _ = destroy(ximg);
+    // Store in the next ring slot, freeing whatever it held.
+    const slot = &self.img_cache[self.cache_next];
+    if (slot.pixels.len > 0) self.allocator.free(slot.pixels);
+    slot.* = .{ .id = img.id, .w = dst_w, .h = dst_h, .pixels = buf };
+    self.cache_next = (self.cache_next + 1) % self.img_cache.len;
+    return buf;
 }
 
 fn drawSeparators(self: *Window, mux: *Mux) void {

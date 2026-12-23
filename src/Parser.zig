@@ -287,7 +287,10 @@ fn sizeInCells(val: []const u8, cell_px: u16) ?u16 {
     if (std.mem.endsWith(u8, val, "px")) {
         const px = std.fmt.parseInt(u32, val[0 .. val.len - 2], 10) catch return null;
         if (cell_px == 0) return null;
-        return @intCast(@min((px + cell_px - 1) / cell_px, std.math.maxInt(u16)));
+        // Do the round-up in u64: px is attacker-controlled and px + cell_px
+        // would overflow u32 (a safe-mode panic) for a huge `width=...px`.
+        const cells = (@as(u64, px) + cell_px - 1) / cell_px;
+        return @intCast(@min(cells, std.math.maxInt(u16)));
     }
     if (std.mem.endsWith(u8, val, "%")) return null; // percentage: let grid size it
     return std.fmt.parseInt(u16, val, 10) catch null;
