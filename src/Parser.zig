@@ -12,9 +12,9 @@
 //! small *state machine*: each incoming byte either does something or moves us
 //! to a new state. This file implements a pragmatic subset of it.
 //!
-//! Zig fits this beautifully: the state is an `enum`, and `switch` over the
-//! state and the byte makes the transitions read like a table. The parser owns
-//! no screen memory; it holds a pointer to a `Grid` and calls methods on it.
+//! In Zig the state is an `enum`, and `switch` over the state and the byte
+//! makes the transitions read like a table. The parser owns no screen memory;
+//! `feed` is handed a `Grid` and calls methods on it.
 
 const std = @import("std");
 const Grid = @import("Grid.zig");
@@ -50,24 +50,15 @@ private: bool = false, // a leading '?' (private/DEC modes) — we ignore these
 utf8_need: u8 = 0, // remaining continuation bytes expected
 utf8_cp: u32 = 0, // code point assembled so far
 
-pub fn init() Parser {
-    return .{};
-}
-
-/// Feed a whole buffer of bytes into `grid`. The hot path for real output.
+/// Feed a buffer of bytes into `grid`. A sequence may be split across calls;
+/// the parser picks up where it left off.
 pub fn feed(self: *Parser, grid: *Grid, bytes: []const u8) void {
     self.grid = grid;
-    for (bytes) |b| self.advanceByte(b);
+    for (bytes) |b| self.advance(b);
 }
 
-/// Feed exactly one byte (handy for tests).
-pub fn advance(self: *Parser, grid: *Grid, b: u8) void {
-    self.grid = grid;
-    self.advanceByte(b);
-}
-
-/// The state machine itself, operating on the grid set by feed/advance.
-fn advanceByte(self: *Parser, b: u8) void {
+/// The state machine itself, operating on the grid set by `feed`.
+fn advance(self: *Parser, b: u8) void {
     switch (self.state) {
         .ground => self.ground(b),
         .escape => self.escape(b),
@@ -85,13 +76,12 @@ fn advanceByte(self: *Parser, b: u8) void {
 
 fn ground(self: *Parser, b: u8) void {
     switch (b) {
-        0x1b => self.beginEscape(),
+        0x1b => self.state = .escape,
         0x0a, 0x0b, 0x0c => self.grid.lineFeed(), // LF, VT, FF
         0x0d => self.grid.carriageReturn(),
         0x08 => self.grid.backspace(),
         0x09 => self.grid.tab(),
-        0x07 => {}, // BEL — nothing visual
-        0x00...0x06, 0x0e...0x1a, 0x1c...0x1f => {}, // other C0 controls: ignore
+        0x00...0x07, 0x0e...0x1a, 0x1c...0x1f => {}, // BEL and other C0: ignore
         else => self.text(b), // 0x20+ : printable (UTF-8)
     }
 }
@@ -128,10 +118,6 @@ fn text(self: *Parser, b: u8) void {
 }
 
 // --- escape state ---------------------------------------------------------
-
-fn beginEscape(self: *Parser) void {
-    self.state = .escape;
-}
 
 fn escape(self: *Parser, b: u8) void {
     switch (b) {
@@ -219,9 +205,8 @@ fn dispatch(self: *Parser, final: u8) void {
         'K' => g.eraseInLine(self.param(0, 0)),
         'X' => g.eraseChars(self.param(0, 1)),
         'm' => g.applySgr(self.params[0..self.nparams]),
-        // Modes (h/l), save/restore cursor (s/u): recognised but not acted on.
-        // These matter for full-screen apps (vim) more than for ls/cat/grep.
-        'h', 'l', 's', 'u' => {},
+        // Everything else is ignored, including modes (h/l) and save/restore
+        // cursor (s/u), which matter for full-screen apps like vim.
         else => {},
     }
 }
@@ -233,7 +218,7 @@ const testing = std.testing;
 test "plain text lands in the grid" {
     var g = try Grid.init(testing.allocator, 2, 10);
     defer g.deinit();
-    var p = Parser.init();
+    var p: Parser = .{};
     p.feed(&g, "hi");
     try testing.expectEqual(@as(u21, 'h'), g.at(0, 0).cp);
     try testing.expectEqual(@as(u21, 'i'), g.at(1, 0).cp);
@@ -242,7 +227,7 @@ test "plain text lands in the grid" {
 test "SGR colour sequence is applied to following text" {
     var g = try Grid.init(testing.allocator, 2, 10);
     defer g.deinit();
-    var p = Parser.init();
+    var p: Parser = .{};
     p.feed(&g, "\x1b[1;31mR");
     try testing.expect(g.at(0, 0).pen.bold);
     try testing.expectEqual(Grid.Color{ .indexed = 1 }, g.at(0, 0).pen.fg);
@@ -251,7 +236,7 @@ test "SGR colour sequence is applied to following text" {
 test "cursor-left CSI moves the cursor" {
     var g = try Grid.init(testing.allocator, 2, 10);
     defer g.deinit();
-    var p = Parser.init();
+    var p: Parser = .{};
     p.feed(&g, "ABC"); // cursor now at column 3
     p.feed(&g, "\x1b[2D"); // move left 2 → column 1
     try testing.expectEqual(@as(u16, 1), g.cx);
@@ -260,7 +245,7 @@ test "cursor-left CSI moves the cursor" {
 test "erase-display clears everything" {
     var g = try Grid.init(testing.allocator, 2, 4);
     defer g.deinit();
-    var p = Parser.init();
+    var p: Parser = .{};
     p.feed(&g, "hi");
     p.feed(&g, "\x1b[2J");
     try testing.expectEqual(@as(u21, ' '), g.at(0, 0).cp);
@@ -269,8 +254,8 @@ test "erase-display clears everything" {
 test "a split multi-byte UTF-8 character still decodes" {
     var g = try Grid.init(testing.allocator, 2, 10);
     defer g.deinit();
-    var p = Parser.init();
-    p.advance(&g, 0xc3); // lead byte of 'é' (U+00E9)
-    p.advance(&g, 0xa9); // continuation byte
+    var p: Parser = .{};
+    p.feed(&g, "\xc3"); // lead byte of 'é' (U+00E9)
+    p.feed(&g, "\xa9"); // continuation byte in a later read
     try testing.expectEqual(@as(u21, 0xe9), g.at(0, 0).cp);
 }

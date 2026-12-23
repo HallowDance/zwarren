@@ -56,11 +56,10 @@ pen: Pen = .{},
 
 // --- scrollback ---
 // Rows that scroll off the top are kept here in a ring buffer so the user can
-// scroll up through history. Each slot is an owned row (its own []Cell); we
-// only ever read slots in [0, hist_len). `view` is how many rows we are
-// scrolled back from the live bottom (0 = showing the live screen).
-hist: [][]Cell = &.{},
-hist_cap: usize = 0,
+// scroll up through history. Each slot is an owned row (its own []Cell); only
+// the `hist_len` slots starting at `hist_start` are live. `view` is how many
+// rows we are scrolled back from the live bottom (0 = showing the live screen).
+hist: [][]Cell,
 hist_start: usize = 0,
 hist_len: usize = 0,
 view: usize = 0,
@@ -71,6 +70,7 @@ const default_history = 5000;
 
 pub fn init(allocator: std.mem.Allocator, rows: u16, cols: u16) !Grid {
     const cells = try allocator.alloc(Cell, @as(usize, rows) * cols);
+    errdefer allocator.free(cells);
     @memset(cells, .{});
     const hist = try allocator.alloc([]Cell, default_history);
     return .{
@@ -79,13 +79,11 @@ pub fn init(allocator: std.mem.Allocator, rows: u16, cols: u16) !Grid {
         .cols = cols,
         .cells = cells,
         .hist = hist,
-        .hist_cap = default_history,
     };
 }
 
 pub fn deinit(self: *Grid) void {
-    var i: usize = 0;
-    while (i < self.hist_len) : (i += 1) self.allocator.free(self.histRow(i));
+    for (0..self.hist_len) |i| self.allocator.free(self.histRow(i));
     self.allocator.free(self.hist);
     self.allocator.free(self.cells);
 }
@@ -94,19 +92,19 @@ pub fn deinit(self: *Grid) void {
 
 /// The i-th oldest history row (0 = oldest still kept).
 fn histRow(self: *const Grid, i: usize) []Cell {
-    return self.hist[(self.hist_start + i) % self.hist_cap];
+    return self.hist[(self.hist_start + i) % self.hist.len];
 }
 
 /// Push a copy of one row into the history ring, evicting the oldest if full.
-fn pushHistory(self: *Grid, row: []const Cell) void {
-    const dup = self.allocator.dupe(Cell, row) catch return; // drop on OOM
-    if (self.hist_len < self.hist_cap) {
-        self.hist[(self.hist_start + self.hist_len) % self.hist_cap] = dup;
+fn pushHistory(self: *Grid, line: []const Cell) void {
+    const dup = self.allocator.dupe(Cell, line) catch return; // drop on OOM
+    if (self.hist_len < self.hist.len) {
+        self.hist[(self.hist_start + self.hist_len) % self.hist.len] = dup;
         self.hist_len += 1;
     } else {
         self.allocator.free(self.hist[self.hist_start]);
         self.hist[self.hist_start] = dup;
-        self.hist_start = (self.hist_start + 1) % self.hist_cap;
+        self.hist_start = (self.hist_start + 1) % self.hist.len;
     }
 }
 
@@ -120,35 +118,34 @@ pub fn scrollToBottom(self: *Grid) void {
     self.view = 0;
 }
 
-/// The cell visible at screen position (x, row) accounting for how far we are
-/// scrolled back. When scrolled up, the top rows come from history; the rest
-/// from the live screen. History rows captured at a narrower width are padded.
-pub fn visibleAt(self: *const Grid, x: u16, row: u16) Cell {
-    const abs = @as(i64, @intCast(self.hist_len)) - @as(i64, @intCast(self.view)) + row;
-    if (abs < @as(i64, @intCast(self.hist_len))) {
-        const r = self.histRow(@intCast(abs));
+/// The cell visible at screen position (x, y) accounting for how far we are
+/// scrolled back. When scrolled up, the top `view` rows come from history; the
+/// rest from the live screen. History rows captured at a narrower width are
+/// padded with blanks.
+pub fn visibleAt(self: *const Grid, x: u16, y: u16) Cell {
+    if (y < self.view) {
+        const r = self.histRow(self.hist_len - self.view + y);
         return if (x < r.len) r[x] else .{};
     }
-    const ly: usize = @intCast(abs - @as(i64, @intCast(self.hist_len)));
-    if (ly < self.rows) return self.cells[ly * self.cols + x];
-    return .{};
+    const live_y = y - self.view;
+    if (live_y >= self.rows or x >= self.cols) return .{};
+    return self.cells[live_y * self.cols + x];
 }
 
 /// A pointer to the cell at (x, y). Coordinates are assumed in-bounds; callers
 /// clamp the cursor before printing.
 pub fn at(self: *Grid, x: u16, y: u16) *Cell {
-    return &self.cells[@as(usize, y) * self.cols + x];
+    return &self.row(y)[x];
 }
 
-/// A blank cell. Erased / scrolled-in regions use the default pen, which is the
-/// common-case behaviour and keeps things predictable.
-fn blank() Cell {
-    return .{ .cp = ' ', .pen = .{} };
+/// Row `y` of the live screen as a slice.
+fn row(self: *Grid, y: usize) []Cell {
+    return self.cells[y * self.cols ..][0..self.cols];
 }
 
-/// Reset the whole grid to blanks and home the cursor.
+/// Reset the whole grid to blanks (default pen) and home the cursor.
 pub fn clear(self: *Grid) void {
-    @memset(self.cells, blank());
+    @memset(self.cells, .{});
     self.cx = 0;
     self.cy = 0;
 }
@@ -159,14 +156,9 @@ pub fn resize(self: *Grid, rows: u16, cols: u16) !void {
     if (rows == self.rows and cols == self.cols) return;
     const cells = try self.allocator.alloc(Cell, @as(usize, rows) * cols);
     @memset(cells, .{});
-    const copy_rows = @min(rows, self.rows);
-    const copy_cols = @min(cols, self.cols);
-    var y: u16 = 0;
-    while (y < copy_rows) : (y += 1) {
-        var x: u16 = 0;
-        while (x < copy_cols) : (x += 1) {
-            cells[@as(usize, y) * cols + x] = self.cells[@as(usize, y) * self.cols + x];
-        }
+    const keep_cols = @min(cols, self.cols);
+    for (0..@min(rows, self.rows)) |y| {
+        @memcpy(cells[y * cols ..][0..keep_cols], self.row(y)[0..keep_cols]);
     }
     self.allocator.free(self.cells);
     self.cells = cells;
@@ -234,63 +226,54 @@ pub fn cursorRight(self: *Grid, n: u16) void {
 }
 
 /// Move to an absolute (1-based, as escape sequences use) row/column, clamped.
-pub fn cursorTo(self: *Grid, row: u16, col: u16) void {
-    self.cy = @min(self.rows - 1, if (row == 0) 0 else row - 1);
-    self.cx = @min(self.cols - 1, if (col == 0) 0 else col - 1);
+pub fn cursorTo(self: *Grid, y: u16, x: u16) void {
+    self.cursorToRow(y);
+    self.cursorToCol(x);
 }
 
-pub fn cursorToCol(self: *Grid, col: u16) void {
-    self.cx = @min(self.cols - 1, if (col == 0) 0 else col - 1);
+pub fn cursorToCol(self: *Grid, x: u16) void {
+    self.cx = @min(self.cols - 1, x -| 1);
 }
 
-pub fn cursorToRow(self: *Grid, row: u16) void {
-    self.cy = @min(self.rows - 1, if (row == 0) 0 else row - 1);
+pub fn cursorToRow(self: *Grid, y: u16) void {
+    self.cy = @min(self.rows - 1, y -| 1);
 }
 
 // --- erasing (CSI J / CSI K / CSI X) --------------------------------------
 
 /// Erase within the current line. mode 0: cursor→end, 1: start→cursor, 2: all.
+/// Erased regions use the default pen, which is the common-case behaviour and
+/// keeps things predictable.
 pub fn eraseInLine(self: *Grid, mode: u16) void {
-    const start: u16 = switch (mode) {
-        1 => 0,
-        else => self.cx,
-    };
-    const end: u16 = switch (mode) {
-        1 => self.cx + 1,
-        else => self.cols,
-    };
-    var x = start;
-    while (x < end and x < self.cols) : (x += 1) self.at(x, self.cy).* = blank();
+    const line = self.row(self.cy);
+    switch (mode) {
+        1 => @memset(line[0..@min(self.cx + 1, self.cols)], .{}),
+        2 => @memset(line, .{}),
+        else => @memset(line[@min(self.cx, self.cols)..], .{}),
+    }
 }
 
 /// Erase within the whole display. mode 0: cursor→end, 1: start→cursor, 2: all.
 pub fn eraseInDisplay(self: *Grid, mode: u16) void {
+    const line_start = @as(usize, self.cy) * self.cols;
     switch (mode) {
-        2, 3 => @memset(self.cells, blank()),
+        2, 3 => @memset(self.cells, .{}),
         1 => {
-            var y: u16 = 0;
-            while (y < self.cy) : (y += 1) {
-                var x: u16 = 0;
-                while (x < self.cols) : (x += 1) self.at(x, y).* = blank();
-            }
+            @memset(self.cells[0..line_start], .{});
             self.eraseInLine(1);
         },
         else => {
             self.eraseInLine(0);
-            var y: u16 = self.cy + 1;
-            while (y < self.rows) : (y += 1) {
-                var x: u16 = 0;
-                while (x < self.cols) : (x += 1) self.at(x, y).* = blank();
-            }
+            @memset(self.cells[line_start + self.cols ..], .{});
         },
     }
 }
 
 /// Erase `n` cells starting at the cursor (CSI X), without moving the cursor.
 pub fn eraseChars(self: *Grid, n: u16) void {
-    var x = self.cx;
-    const end = @min(self.cols, self.cx + @max(n, 1));
-    while (x < end) : (x += 1) self.at(x, self.cy).* = blank();
+    const line = self.row(self.cy);
+    const start = @min(self.cx, self.cols);
+    @memset(line[start..@min(self.cols, start + @max(n, 1))], .{});
 }
 
 // --- scrolling ------------------------------------------------------------
@@ -298,24 +281,13 @@ pub fn eraseChars(self: *Grid, n: u16) void {
 /// Scroll the whole screen up by `n` rows, filling the bottom with blanks.
 /// This is what makes output "flow" upward once the screen fills.
 pub fn scrollUp(self: *Grid, n: u16) void {
-    const shift = @min(n, self.rows);
-    const cols = self.cols;
+    const shift = @as(usize, @min(n, self.rows)) * self.cols;
     // The rows about to fall off the top go into scrollback first.
-    var k: u16 = 0;
-    while (k < shift) : (k += 1) {
-        self.pushHistory(self.cells[@as(usize, k) * cols ..][0..cols]);
-    }
-    // Move surviving rows up.
-    var y: u16 = 0;
-    while (y + shift < self.rows) : (y += 1) {
-        const dst = self.cells[@as(usize, y) * cols ..][0..cols];
-        const src = self.cells[@as(usize, y + shift) * cols ..][0..cols];
-        @memcpy(dst, src);
-    }
-    // Blank the rows that scrolled in at the bottom.
-    while (y < self.rows) : (y += 1) {
-        @memset(self.cells[@as(usize, y) * cols ..][0..cols], blank());
-    }
+    for (0..@min(n, self.rows)) |y| self.pushHistory(self.row(y));
+    // Move surviving rows up, then blank the rows that scrolled in at the bottom.
+    const keep = self.cells.len - shift;
+    std.mem.copyForwards(Cell, self.cells[0..keep], self.cells[shift..]);
+    @memset(self.cells[keep..], .{});
 }
 
 // --- colours & attributes (CSI m, "SGR") ----------------------------------
@@ -469,4 +441,54 @@ test "erase in line clears from the cursor to the end" {
     try testing.expectEqual(@as(u21, 'e'), g.at(1, 0).cp);
     try testing.expectEqual(@as(u21, ' '), g.at(2, 0).cp);
     try testing.expectEqual(@as(u21, ' '), g.at(4, 0).cp);
+}
+
+/// Test helper: the characters of row `y` as a string (ASCII only).
+fn rowText(g: *Grid, y: u16, buf: []u8) []const u8 {
+    for (g.row(y), 0..) |cell, x| buf[x] = @intCast(cell.cp);
+    return buf[0..g.cols];
+}
+
+test "erase in display before and after the cursor" {
+    var g = try Grid.init(testing.allocator, 3, 3);
+    defer g.deinit();
+    @memset(g.cells, .{ .cp = 'x' });
+    var buf: [3]u8 = undefined;
+
+    g.cursorTo(2, 2); // middle cell
+    g.eraseInDisplay(0);
+    try testing.expectEqualStrings("xxx", rowText(&g, 0, &buf));
+    try testing.expectEqualStrings("x  ", rowText(&g, 1, &buf));
+    try testing.expectEqualStrings("   ", rowText(&g, 2, &buf));
+
+    @memset(g.cells, .{ .cp = 'x' });
+    g.eraseInDisplay(1);
+    try testing.expectEqualStrings("   ", rowText(&g, 0, &buf));
+    try testing.expectEqualStrings("  x", rowText(&g, 1, &buf));
+    try testing.expectEqualStrings("xxx", rowText(&g, 2, &buf));
+}
+
+test "erase chars stops at the end of the line" {
+    var g = try Grid.init(testing.allocator, 1, 4);
+    defer g.deinit();
+    for ("abcd") |ch| g.print(ch);
+    g.cursorToCol(2);
+    g.eraseChars(10);
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("a   ", rowText(&g, 0, &buf));
+}
+
+test "resize keeps the top-left region and clamps the cursor" {
+    var g = try Grid.init(testing.allocator, 2, 3);
+    defer g.deinit();
+    for ("abc") |ch| g.print(ch);
+    g.carriageReturn();
+    g.lineFeed();
+    for ("def") |ch| g.print(ch);
+    try g.resize(3, 2);
+    var buf: [2]u8 = undefined;
+    try testing.expectEqualStrings("ab", rowText(&g, 0, &buf));
+    try testing.expectEqualStrings("de", rowText(&g, 1, &buf));
+    try testing.expectEqualStrings("  ", rowText(&g, 2, &buf));
+    try testing.expectEqual(@as(u16, 1), g.cx);
 }

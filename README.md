@@ -17,7 +17,7 @@ Linux only.
 
 ## Requirements
 
-- Zig 0.16
+- Zig 0.17
 - Linux with X11
 - libX11, libXft, fontconfig, libutil
 

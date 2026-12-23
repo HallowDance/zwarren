@@ -6,9 +6,8 @@
 //! multiplexer (`Mux`) holds an array of these — one per pane — so four AI
 //! agents can each run in their own independent terminal inside one window.
 //!
-//! Because `Parser` no longer stores a pointer to its grid (it takes one per
-//! call), a `Session` can own both a `Grid` and a `Parser` by value with no
-//! dangling-pointer hazard, even when stored inside an array.
+//! `Parser` is handed its grid on every `feed` rather than keeping a pointer,
+//! so a `Session` can own both by value and be moved freely.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -16,7 +15,6 @@ const Grid = @import("Grid.zig");
 const Parser = @import("Parser.zig");
 const Session = @This();
 
-allocator: std.mem.Allocator,
 child: sys.Child,
 grid: Grid,
 parser: Parser = .{},
@@ -28,9 +26,10 @@ activity: bool = false,
 
 /// Spawn `argv` on a new PTY sized to `rows`x`cols` and wire up its grid.
 pub fn init(allocator: std.mem.Allocator, argv: []const [*:0]const u8, rows: u16, cols: u16) !Session {
-    const grid = try Grid.init(allocator, rows, cols);
+    var grid = try Grid.init(allocator, rows, cols);
+    errdefer grid.deinit();
     const child = try sys.spawn(argv, .{ .rows = rows, .cols = cols });
-    return .{ .allocator = allocator, .child = child, .grid = grid };
+    return .{ .child = child, .grid = grid };
 }
 
 pub fn deinit(self: *Session) void {

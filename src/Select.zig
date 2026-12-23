@@ -14,8 +14,6 @@ const std = @import("std");
 const Grid = @import("Grid.zig");
 const Select = @This();
 
-/// Are we in copy mode at all?
-active: bool = false,
 /// Has the user anchored a selection (pressed v / Space), or are they just
 /// moving the cursor around before marking?
 marking: bool = false,
@@ -29,7 +27,7 @@ ay: u16 = 0,
 /// Enter copy mode with the cursor at a starting cell (usually the terminal's
 /// own cursor position).
 pub fn enter(self: *Select, x: u16, y: u16) void {
-    self.* = .{ .active = true, .cx = x, .cy = y };
+    self.* = .{ .cx = x, .cy = y };
 }
 
 /// Leave copy mode entirely.
@@ -91,8 +89,8 @@ pub fn contains(self: *const Select, x: u16, y: u16) bool {
 pub fn extract(self: *const Select, grid: *Grid, allocator: std.mem.Allocator) ![]u8 {
     const b = self.bounds() orelse return allocator.alloc(u8, 0);
 
-    var out = std.array_list.Managed(u8).init(allocator);
-    defer out.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
 
     var y = b.sy;
     while (y <= b.ey) : (y += 1) {
@@ -107,16 +105,14 @@ pub fn extract(self: *const Select, grid: *Grid, allocator: std.mem.Allocator) !
             // Use the *visible* cell so selections reach into scrollback.
             const cp = grid.visibleAt(x, y).cp;
             const n = std.unicode.utf8Encode(if (cp < 0x20) ' ' else cp, &enc) catch 1;
-            try out.appendSlice(enc[0..n]);
+            try out.appendSlice(allocator, enc[0..n]);
         }
         // Trim trailing spaces on this line.
-        while (out.items.len > line_begin and out.items[out.items.len - 1] == ' ') {
-            _ = out.pop();
-        }
-        if (y != b.ey) try out.append('\n');
+        out.shrinkRetainingCapacity(line_begin + std.mem.trimEnd(u8, out.items[line_begin..], " ").len);
+        if (y != b.ey) try out.append(allocator, '\n');
     }
 
-    return allocator.dupe(u8, out.items);
+    return out.toOwnedSlice(allocator);
 }
 
 // --- tests ----------------------------------------------------------------
@@ -124,7 +120,7 @@ pub fn extract(self: *const Select, grid: *Grid, allocator: std.mem.Allocator) !
 const testing = std.testing;
 
 test "bounds normalize regardless of drag direction" {
-    var s: Select = .{ .active = true, .marking = true, .ax = 5, .ay = 2, .cx = 1, .cy = 1 };
+    var s: Select = .{ .marking = true, .ax = 5, .ay = 2, .cx = 1, .cy = 1 };
     const b = s.bounds().?;
     try testing.expectEqual(@as(u16, 1), b.sx);
     try testing.expectEqual(@as(u16, 1), b.sy);
@@ -133,7 +129,7 @@ test "bounds normalize regardless of drag direction" {
 }
 
 test "contains uses reading-order stream semantics" {
-    var s: Select = .{ .active = true, .marking = true, .ax = 2, .ay = 0, .cx = 1, .cy = 1 };
+    var s: Select = .{ .marking = true, .ax = 2, .ay = 0, .cx = 1, .cy = 1 };
     // Row 0 from col 2 onward, all of the middle, row 1 up to col 1.
     try testing.expect(!s.contains(1, 0)); // before start on first row
     try testing.expect(s.contains(2, 0)); // start
@@ -146,20 +142,20 @@ test "contains uses reading-order stream semantics" {
 test "extract pulls selected text and trims trailing spaces" {
     var g = try Grid.init(testing.allocator, 2, 10);
     defer g.deinit();
-    var p = @import("Parser.zig").init();
+    var p: @import("Parser.zig") = .{};
     p.feed(&g, "hello"); // row 0
     g.carriageReturn();
     g.lineFeed();
     p.feed(&g, "world"); // row 1
 
-    var s: Select = .{ .active = true, .marking = true, .ax = 0, .ay = 0, .cx = 4, .cy = 1 };
+    var s: Select = .{ .marking = true, .ax = 0, .ay = 0, .cx = 4, .cy = 1 };
     const text = try s.extract(&g, testing.allocator);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("hello\nworld", text);
 }
 
 test "not marking selects nothing" {
-    var s: Select = .{ .active = true, .marking = false, .cx = 3, .cy = 3 };
+    var s: Select = .{ .marking = false, .cx = 3, .cy = 3 };
     try testing.expect(s.bounds() == null);
     try testing.expect(!s.contains(3, 3));
 }
