@@ -8,8 +8,8 @@
 //! `Mux` what to do.
 //!
 //! Zig/Xlib notes that bit us and are worth remembering:
-//!   * `DefaultScreen`/`RootWindow`/... are function-like C macros @cImport
-//!     can't translate — call the real `XDefaultScreen`/`XRootWindow`.
+//!   * `DefaultScreen`/`RootWindow`/... are function-like C macros translate-c
+//!     can't turn into functions — call the real `XDefaultScreen`/`XRootWindow`.
 //!   * Measure a glyph with `XftTextExtentsUtf8` for the cell width; don't trust
 //!     `max_advance_width` (fontconfig inflates it for wide fallback glyphs).
 
@@ -17,13 +17,7 @@ const std = @import("std");
 const Grid = @import("Grid.zig");
 const Mux = @import("Mux.zig");
 
-const c = @cImport({
-    @cInclude("X11/Xlib.h");
-    @cInclude("X11/Xatom.h");
-    @cInclude("X11/Xft/Xft.h");
-    @cInclude("X11/keysym.h");
-    @cInclude("fontconfig/fontconfig.h"); // per-glyph font fallback
-});
+const c = @import("c");
 
 pub const CellSize = struct { rows: u16, cols: u16 };
 

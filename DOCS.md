@@ -309,26 +309,25 @@ The real terminal does three extra things:
 
 ## 6. `sys.zig` and talking to C
 
-Zig has first-class C interop, and this file shows it off. `@cImport` translates
-C headers into a Zig namespace at compile time:
+Zig has first-class C interop. Every header we need is listed in `src/c.h`,
+and `build.zig` runs it through a translate-c step that turns it into a Zig
+module (Zig 0.17 removed the old in-source `@cImport` builtin in favour of this):
 
 ```zig
-pub const c = @cImport({
-    @cInclude("pty.h");        // forkpty
-    @cInclude("sys/ioctl.h");  // ioctl, TIOCGWINSZ, struct winsize
-    @cInclude("unistd.h");     // write, execvp, isatty
-    // ...
-});
+// build.zig
+const translate_c = b.addTranslateC(.{ .root_source_file = b.path("src/c.h"), ... });
+exe_mod.addImport("c", translate_c.createModule());
+
+// sys.zig / x11.zig
+pub const c = @import("c");
 ```
 
 After this, `c.forkpty`, `c.struct_winsize`, `c.TIOCGWINSZ` are just... there.
-No binding generator, no FFI boilerplate. Two practical notes the code calls
-out:
+No hand-written bindings. Two practical notes:
 
-- **Import C once.** Each `@cImport` is its own translation unit, so a
-  `struct_winsize` from one import is a *different type* from another's. We
-  import in `sys.zig` and re-export as `sys.c` so the whole program shares one
-  set of C types.
+- **Translate C once.** Each translation is its own set of types, so a
+  `struct_winsize` from one is a *different type* from another's. One header,
+  one module, shared by the whole program.
 - **Wrap the raw calls.** Instead of returning `-1` and making callers inspect
   `errno`, `sys.read` returns a tagged union — `.data`, `.again`, or `.eof` —
   so the event loop handles each case explicitly. (`.eof` is also how a child
@@ -350,7 +349,7 @@ A graphical backend has five jobs, and `x11.zig` is organised around them:
 1. **Create a window.** Open a connection to the X server, create a window, and
    map it. One Zig-specific gotcha lives here: X11's `DefaultScreen`,
    `RootWindow`, `BlackPixel`, etc. are *function-like C macros*, and
-   `@cImport` cannot translate those. The fix is to call the real underlying
+   translate-c cannot turn those into functions. The fix is to call the real underlying
    functions — `XDefaultScreen`, `XRootWindow`, … — which the macros are just
    shorthand for. (This is the single most common wall people hit using Xlib
    from Zig; now you know the workaround.)
@@ -512,7 +511,7 @@ Things you'll meet in the source, and what they mean:
 | `0x30...0x39 =>`                 | **Range pattern** in `switch`; arms may not overlap.                 |
 | `@intCast`, `@ptrCast`, `@memset` | **Builtins** (start with `@`): compiler-level operations — conversions, casts, memory ops. |
 | `std.mem.Allocator`              | **Explicit allocation**: there's no hidden global allocator or GC; whoever needs memory is handed an allocator and is responsible for freeing it. |
-| `@cImport` / `@cInclude`         | Compile-time **C interop**: turn C headers into a Zig namespace.     |
+| `@import("c")` + `addTranslateC` | **C interop**: the build turns C headers into a Zig module.          |
 | `comptime`                       | Runs at **compile time** (e.g. `bufPrint`'s format string is `comptime`). |
 | `t.lflag.ECHO = false;`          | Zig models C bitflag fields as **packed structs of bools** — far clearer than `&= ~ECHO`. |
 

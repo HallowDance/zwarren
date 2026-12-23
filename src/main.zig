@@ -399,3 +399,11 @@ fn enableRawMode() ?posix.termios {
 fn restoreMode(orig: posix.termios) void {
     posix.tcsetattr(0, .FLUSH, orig) catch {};
 }
+
+// `zig build test` only sees tests in files the test root references from a
+// test, so pull in every module that has some.
+test {
+    _ = Grid;
+    _ = Parser;
+    _ = @import("Select.zig");
+}

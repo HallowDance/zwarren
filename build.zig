@@ -26,20 +26,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // We use libc for the POSIX terminal/PTY functions (forkpty, ioctl, ...).
-    // `link_libc` makes the C standard library available to @cImport, and
-    // linking `util` provides forkpty/openpty on Linux (it lives in libutil).
-    exe_mod.link_libc = true;
-    exe_mod.linkSystemLibrary("util", .{});
-
-    // The GUI backend (src/x11.zig) needs X11 and Xft. We resolve these through
-    // pkg-config, which also supplies Xft's include paths (it pulls in
-    // freetype/fontconfig headers).
-    exe_mod.linkSystemLibrary("X11", .{});
-    exe_mod.linkSystemLibrary("xft", .{ .use_pkg_config = .force });
-    // We call fontconfig directly for per-glyph font fallback, so link it
-    // explicitly (Xft's pkg-config line doesn't pull it in for our own refs).
-    exe_mod.linkSystemLibrary("fontconfig", .{});
+    // C interop. Zig 0.17 dropped `@cImport`; instead a translate-c build step
+    // turns src/c.h into a Zig module we `@import("c")`. The libraries listed
+    // here are linked into anything that imports it. libutil provides forkpty;
+    // Xft goes through pkg-config so its freetype/fontconfig include paths are
+    // found; fontconfig is called directly for per-glyph font fallback.
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate_c.linkSystemLibrary("util", .{});
+    translate_c.linkSystemLibrary("X11", .{});
+    translate_c.linkSystemLibrary("xft", .{ .use_pkg_config = .force });
+    translate_c.linkSystemLibrary("fontconfig", .{});
+    exe_mod.addImport("c", translate_c.createModule());
 
     const exe = b.addExecutable(.{
         .name = "zwarren",
@@ -52,7 +53,7 @@ pub fn build(b: *std.Build) void {
     // `zig build run [-- args...]` — build then execute, forwarding any args.
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Build and run zwarren");
     run_step.dependOn(&run_cmd.step);
 
